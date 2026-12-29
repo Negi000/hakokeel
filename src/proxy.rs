@@ -1,4 +1,4 @@
-use crate::config::{ProxyConfig, RouteConfig};
+use crate::config::{load_api_keys_file, resolve_relative_path, ProxyConfig, RouteConfig};
 use crate::protocol::ProxyStatus;
 use bytes::Bytes;
 use http::header::{
@@ -77,11 +77,27 @@ impl ProxyRuntime {
         }
     }
 
-    pub async fn apply_config(&mut self, cfg: &ProxyConfig) {
+    pub async fn apply_config(&mut self, cfg: &ProxyConfig, base_dir: &Path) {
         self.enabled = cfg.enabled;
+        let mut api_keys = cfg.supabase_api_keys.clone();
+        if let Some(ref raw_path) = cfg.supabase_api_keys_file {
+            let key_path = resolve_relative_path(base_dir, raw_path);
+            match load_api_keys_file(&key_path) {
+                Ok(file_keys) => {
+                    for k in file_keys {
+                        if !k.is_empty() && !api_keys.iter().any(|existing| existing == &k) {
+                            api_keys.push(k);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("warning: {e:#}");
+                }
+            }
+        }
         self.snapshot_tx.send_replace(Arc::new(ProxySnapshot {
             routes: cfg.routes.clone(),
-            supabase_api_keys: cfg.supabase_api_keys.clone(),
+            supabase_api_keys: api_keys,
         }));
 
         let needs_restart = !cfg.enabled

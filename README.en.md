@@ -112,6 +112,17 @@ hakokeel logs my-ai -n 50
 hakokeel stop my-ai
 hakokeel rm my-ai
 
+# Native systemd integration (for VPS / mini-PC hosts with systemd)
+hakokeel systemd print                                   # inspect generated unit
+hakokeel systemd install --now                           # Type=simple (up --foreground)
+hakokeel systemd install --mode oneshot --requires-mount /srv/data --now
+hakokeel systemd status
+hakokeel systemd uninstall
+# (Use --user for user units and --name to customize the unit name. Non-root symlink targets are auto-added to RequiresMountsFor=.)
+
+# Keep secrets outside hakokeel.toml using --env-file
+hakokeel run my-app --env-file ~/.hakokeel/my-app.env -- node server.js
+
 # Check for or install the latest release (SHA-256 verified; keeps running services alive by default)
 hakokeel update --check
 hakokeel update                # atomic binary replacement only
@@ -125,9 +136,10 @@ See [SECURITY.md](SECURITY.md) for the threat model and best-effort solo-maintai
 
 - Proxy defaults to `127.0.0.1:18080` (explicit `--listen 0.0.0.0:18080` required to expose externally).
 - Hop-by-hop header stripping, WebSocket-only upgrades, 10s / 64 KiB / 100-header limits, 1024 connection cap, upstream timeouts, constant-time API key compare, `?apikey=` rejected outside WebSocket, loopback-only XFF trust, dotfile/symlink-escape blocking, CRLF-safe redirects.
-- State dir `0700`; config, secrets, logs, and IPC socket `0600` (`umask 0o177`); IPC 1 MiB / 10s cap and `SO_PEERCRED` UID check (with `proot -0` real-UID compatibility).
+- State dir `0700`; config, secrets, logs, and IPC socket `0600` (`umask 0o177`, symlink-preserving atomic writes); IPC 1 MiB / 10s cap and `SO_PEERCRED` UID check (with `proot -0` real-UID compatibility).
+- Secret separation: `supabase up` stores Auth/PostgREST env secrets in `0600` files under `~/.hakokeel/supabase/` (`auth.env`, `rest.env`) and references `secrets.json` via `supabase_api_keys_file` rather than embedding secrets inside `hakokeel.toml` (`hakokeel.toml` itself remains `0600`, and legacy inline configs remain supported). Use `--env-file` for any service.
 - Pinned versions and embedded SHA-256 verification for PostgREST, Supabase Auth, and `cloudflared`; `TUNNEL_TOKEN` passed via env var.
-- Supabase autoconfirm & anonymous sign-ins OFF by default; no default `anon` table grants.
+- Supabase autoconfirm & anonymous sign-ins OFF by default; no default `anon` table grants. When `supabase up` freshly installs PostgreSQL via `apt-get` on a systemd host, it automatically disables the unused default `postgresql.service` (port 5432); pre-existing installations are untouched.
 
 ## Contributing & License
 

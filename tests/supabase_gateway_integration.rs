@@ -178,3 +178,85 @@ supabase_apikey_auth = true
     assert!(down.status.success());
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn test_supabase_gateway_api_keys_file_json() {
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
+    let home = temp_home("keysfile");
+    let (upstream_port, upstream_thread) = spawn_echo_auth_upstream();
+    let proxy_port = free_port();
+    let proxy_addr = format!("127.0.0.1:{}", proxy_port);
+
+    let keys_file = home.join("secrets.json");
+    fs::write(
+        &keys_file,
+        r#"{"anon_key":"file-anon-key","service_role_key":"file-service-key"}"#,
+    )
+    .unwrap();
+
+    let toml_cfg = format!(
+        r#"
+[proxy]
+enabled = true
+listen = "{addr}"
+supabase_api_keys_file = "secrets.json"
+
+[proxy.routes."/rest/v1"]
+upstream = "127.0.0.1:{up}"
+strip_prefix = true
+cors = true
+supabase_apikey_auth = true
+"#,
+        addr = proxy_addr,
+        up = upstream_port
+    );
+    fs::write(home.join("hakokeel.toml"), toml_cfg).unwrap();
+
+    let up = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["up"])
+        .output()
+        .unwrap();
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+
+    let bad = send_raw(
+        &proxy_addr,
+        &format!(
+            "GET /rest/v1/items HTTP/1.1\r\nHost: {}\r\napikey: wrong\r\nConnection: close\r\n\r\n",
+            proxy_addr
+        ),
+    );
+    assert!(bad.starts_with("HTTP/1.1 401"), "got:\n{}", bad);
+
+    let ok = send_raw(
+        &proxy_addr,
+        &format!(
+            "GET /rest/v1/items HTTP/1.1\r\nHost: {}\r\napikey: file-anon-key\r\nConnection: close\r\n\r\n",
+            proxy_addr
+        ),
+    );
+    assert!(ok.starts_with("HTTP/1.1 200"), "got:\n{}", ok);
+
+    let ok2 = send_raw(
+        &proxy_addr,
+        &format!(
+            "GET /rest/v1/items HTTP/1.1\r\nHost: {}\r\napikey: file-service-key\r\nConnection: close\r\n\r\n",
+            proxy_addr
+        ),
+    );
+    assert!(ok2.starts_with("HTTP/1.1 200"), "got:\n{}", ok2);
+
+    let _ = upstream_thread.join();
+
+    let down = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["down"])
+        .output()
+        .unwrap();
+    assert!(down.status.success());
+    let _ = fs::remove_dir_all(&home);
+}

@@ -113,9 +113,20 @@ hakokeel logs my-ai -n 50
 hakokeel stop my-ai
 hakokeel rm my-ai
 
-# 自動起動・互換シム
+# 自動起動・互換シム（systemd の無いコンテナ / proot 環境向け）
 hakokeel autostart --enable
 hakokeel install-shims
+
+# systemd 統合（VPS / ミニPC など systemd 環境向け）
+hakokeel systemd print                                   # 生成される unit を確認
+hakokeel systemd install --now                           # Type=simple (up --foreground) で登録・起動
+hakokeel systemd install --mode oneshot --requires-mount /srv/data --now
+hakokeel systemd status
+hakokeel systemd uninstall
+# （※ --user でユーザー単位の unit、--name で unit 名を変更可能。シンボリックリンク先の別マウントは RequiresMountsFor= に自動検出されます）
+
+# 秘密情報を hakokeel.toml から分離してサービス起動
+hakokeel run my-app --env-file ~/.hakokeel/my-app.env -- node server.js
 
 # 更新確認・自己アップデート（SHA-256検証付き・既定では稼働中サービスを止めない）
 hakokeel update --check
@@ -139,16 +150,18 @@ hakokeel update --restart      # 置換後にデーモンも再起動
 
 - **安全な既定待受**: リバースプロキシは既定で `127.0.0.1:18080` にバインド（`0.0.0.0` 公開は明示指定）。
 - **プロキシ防御**: hop-by-hop ヘッダー除去、WebSocket 以外の Upgrade 拒否、ヘッダー読込 10s / 64 KiB / 100 本上限、同時接続上限 1024、上流タイムアウト、定数時間 API キー比較、WebSocket 以外での `?apikey=` 拒否、ループバック以外からの XFF 非信頼、ドットファイル・シンボリックリンク脱出防止、CRLF を含むリダイレクトヘッダー拒否。
-- **IPC・ファイル権限**: `~/.hakokeel` を `0700`、設定・秘密情報・ログ・IPC ソケットを `0600`（`umask 0o177` 下で bind）、IPC 1 MiB / 10s 制限、`SO_PEERCRED` UID 検証（`proot -0` 実 UID 対応）。
+- **IPC・ファイル権限**: `~/.hakokeel` を `0700`、設定・秘密情報・ログ・IPC ソケットを `0600`（`umask 0o177` 下で bind、シンボリックリンク保持＆原子的置換）、IPC 1 MiB / 10s 制限、`SO_PEERCRED` UID 検証（`proot -0` 実 UID 対応）。
+- **秘密情報の分離**: `supabase up` は Auth / PostgREST の環境変数とゲートウェイ API キーを `hakokeel.toml` に直書きせず、`~/.hakokeel/supabase/` 配下の `0600` ファイル（`auth.env` / `rest.env` / `secrets.json`）へ分離します（`hakokeel.toml` 自体も `0600`・既存のインライン定義も後方互換で動作）。任意サービスでも `--env-file` が利用可能です。
 - **サプライチェーン・秘密情報**: PostgREST / Supabase Auth / `cloudflared` の版固定＋SHA-256 検証、`TUNNEL_TOKEN` の環境変数渡し、CSPRNG＋リジェクションサンプリングによる秘密値生成。
-- **Supabase 安全な既定値**: メール自動確認・匿名サインイン既定 OFF（`HAKOKEEL_AUTOCONFIRM=1` で有効化）、新規テーブルへの `anon` 自動権限付与廃止。
+- **Supabase 安全な既定値**: メール自動確認・匿名サインイン既定 OFF（`HAKOKEEL_AUTOCONFIRM=1` で有効化）、新規テーブルへの `anon` 自動権限付与廃止。systemd 環境で `supabase up` 自身が `apt` から PostgreSQL を新規導入した場合のみ、未使用の既定 `postgresql.service`（ポート 5432）を自動で無効化・停止します。
 
 ## ロードマップ
 
 - **Phase 1–5（完了）**: 環境診断 (`doctor`)・非特権スーパーバイザ・リバプロ＆トンネル・TUI ダッシュボード・Docker 無し Supabase 互換コア
 - **Phase 6 / v0.6.0（完了）**: セキュリティハードニング・OSS 公開基盤整備（CI / Release / ライセンス / 日英ドキュメント）
 - **v0.6.1–v0.6.2（完了）**: デーモン生存性強化（`panic = "unwind"`・本番 `unwrap` ゼロ・指数バックオフ・稼働中 TCP ヘルスチェック・孫プロセス `SIGTERM` 清掃）・`hakokeel` へ改名
-- **v0.6.3（現在）**: 実戦記録 #1 反映（プロセスツリー PSS/RSS メモリ集計・cgroup v2 working-set / cache 分離表示・更新検知＆SHA-256 自己アップデート `hakokeel update` / TUI `U`・原子的 `install.sh`）
+- **v0.6.3（完了）**: 実戦記録 #1 反映（プロセスツリー PSS/RSS メモリ集計・cgroup v2 working-set / cache 分離表示・更新検知＆SHA-256 自己アップデート `hakokeel update` / TUI `U`・原子的 `install.sh`）
+- **v0.6.4（現在）**: 実機 systemd 稼働レポート反映（`HOME` 未設定時の passwd 解決＆設定不在エラー・`supabase sql` 末尾 `;` 自動補完・`hakokeel systemd` & `up --foreground`・apt 既定 `postgresql.service` 自動停止・`env_file` / `supabase_api_keys_file` 分離・`save_config` シンボリックリンク保持）
 
 ## ライセンス
 

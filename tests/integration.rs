@@ -394,3 +394,178 @@ fn test_graceful_grandchild_sigterm_on_parent_exit() {
         .output();
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn test_up_missing_config_fails_and_allow_empty_succeeds() {
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
+    let home = temp_home("missing-cfg");
+
+    let fail_up = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["up"])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_up.status.success(),
+        "expected up without config to fail"
+    );
+    let stderr = String::from_utf8_lossy(&fail_up.stderr);
+    assert!(
+        stderr.contains("config file not found"),
+        "unexpected stderr: {}",
+        stderr
+    );
+
+    let ok_up = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["up", "--allow-empty"])
+        .output()
+        .unwrap();
+    assert!(
+        ok_up.status.success(),
+        "up --allow-empty failed: {}",
+        String::from_utf8_lossy(&ok_up.stderr)
+    );
+
+    let _ = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["down"])
+        .output();
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn test_up_foreground_exits_cleanly_on_sigterm() {
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
+    let home = temp_home("foreground");
+    fs::write(
+        home.join("hakokeel.toml"),
+        "[proxy]\nenabled = false\n\n[services.sleeper]\ncommand = \"sleep 30\"\nautostart = true\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["up", "--foreground"])
+        .spawn()
+        .unwrap();
+
+    let mut online = false;
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        let st = Command::new(bin)
+            .env("HAKOKEEL_HOME", &home)
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        if st.status.success() {
+            if let Ok(svcs) = serde_json::from_slice::<serde_json::Value>(&st.stdout) {
+                if svcs
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|s| s["state"].as_str())
+                    == Some("running")
+                {
+                    online = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(online, "foreground daemon did not start sleeper service");
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+
+    let mut exited = None;
+    for _ in 0..50 {
+        if let Some(status) = child.try_wait().unwrap() {
+            exited = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let status = exited.expect("foreground daemon did not exit on SIGTERM");
+    assert!(status.success(), "unexpected exit status: {:?}", status);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn test_env_file_injection_and_inline_override() {
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
+    let home = temp_home("envfile");
+    let env_file = home.join("secrets.env");
+    let out_file = home.join("captured.txt");
+    fs::write(&env_file, "SECRET_A=from_file\nOVERRIDE_ME=file_val\n").unwrap();
+
+    let cmd_str = format!(
+        "echo \"$SECRET_A:$OVERRIDE_ME\" > \"{}\"; sleep 5",
+        out_file.display()
+    );
+    let run = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args([
+            "run",
+            "envtest",
+            "--env-file",
+            "secrets.env",
+            "--env",
+            "OVERRIDE_ME=inline_val",
+            "--",
+            "/bin/sh",
+            "-c",
+            &cmd_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let mut captured = String::new();
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Ok(s) = fs::read_to_string(&out_file) {
+            if !s.trim().is_empty() {
+                captured = s;
+                break;
+            }
+        }
+    }
+    assert_eq!(captured.trim(), "from_file:inline_val");
+
+    let _ = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["down"])
+        .output();
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn test_home_unset_resolves_via_passwd_in_systemd_print() {
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
+    let out = Command::new(bin)
+        .env_remove("HOME")
+        .env_remove("HAKOKEEL_HOME")
+        .args(["systemd", "print"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "systemd print failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let unit = String::from_utf8_lossy(&out.stdout);
+    assert!(unit.contains("Type=simple\n"), "unit:\n{}", unit);
+    assert!(unit.contains("Environment=HOME=/"), "unit:\n{}", unit);
+    assert!(
+        unit.contains("/.hakokeel\n") && !unit.contains("/tmp/.hakokeel"),
+        "expected passwd-resolved HOME/.hakokeel, got unit:\n{}",
+        unit
+    );
+}

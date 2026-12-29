@@ -1,4 +1,7 @@
-use crate::config::{load_config, ServiceConfig, StatePaths};
+use crate::config::{
+    load_config, load_env_file, resolve_relative_path, resolve_user_home_dir, ServiceConfig,
+    StatePaths,
+};
 use crate::protocol::{read_rss_bytes, Request, Response, ServiceStatus};
 use crate::proxy::{ProxyRuntime, SharedProxyRuntime};
 use anyhow::{Context, Result};
@@ -148,6 +151,11 @@ pub fn ensure_daemon_running(paths: &StatePaths) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
+    if std::env::var_os("HOME").filter(|s| !s.is_empty()).is_none() {
+        if let Some(home) = resolve_user_home_dir() {
+            cmd.env("HOME", home);
+        }
+    }
 
     unsafe {
         cmd.pre_exec(|| {
@@ -374,12 +382,16 @@ async fn process_request(
 }
 
 async fn reload_services(state: &Arc<Mutex<DaemonState>>, start_autostart: bool) -> Result<String> {
-    let (config_path, proxy) = {
+    let (base_dir, config_path, proxy) = {
         let guard = state.lock().await;
-        (guard.paths.config.clone(), Arc::clone(&guard.proxy))
+        (
+            guard.paths.home.clone(),
+            guard.paths.config.clone(),
+            Arc::clone(&guard.proxy),
+        )
     };
     let cfg = load_config(&config_path)?;
-    proxy.lock().await.apply_config(&cfg.proxy).await;
+    proxy.lock().await.apply_config(&cfg.proxy, &base_dir).await;
     let proxy_status = proxy.lock().await.status();
 
     let mut started = 0usize;
@@ -656,24 +668,48 @@ async fn supervise_service(
             rt.config.clone()
         };
 
-        let mut cmd = TokioCommand::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(&cfg.command)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .envs(&cfg.env)
-            .process_group(0);
-
-        if let Some(ref cwd) = cfg.cwd {
-            cmd.current_dir(cwd);
+        let mut env_error: Option<String> = None;
+        let mut merged_env = BTreeMap::new();
+        if let Some(ref raw_env_file) = cfg.env_file {
+            let env_path = resolve_relative_path(&paths.home, raw_env_file);
+            match load_env_file(&env_path) {
+                Ok(vars) => merged_env.extend(vars),
+                Err(e) => env_error = Some(format!("{e:#}")),
+            }
         }
 
-        let mut child = match cmd.spawn() {
+        let spawn_res: std::result::Result<tokio::process::Child, String> =
+            if let Some(err_msg) = env_error {
+                Err(err_msg)
+            } else {
+                merged_env.extend(cfg.env.clone());
+                if std::env::var_os("HOME").filter(|s| !s.is_empty()).is_none()
+                    && !merged_env.contains_key("HOME")
+                {
+                    if let Some(home) = resolve_user_home_dir() {
+                        merged_env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+                    }
+                }
+                let mut cmd = TokioCommand::new("/bin/sh");
+                cmd.arg("-c")
+                    .arg(&cfg.command)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .envs(&merged_env)
+                    .process_group(0);
+
+                if let Some(ref cwd) = cfg.cwd {
+                    cmd.current_dir(cwd);
+                }
+                cmd.spawn().map_err(|e| format!("spawn failed: {}", e))
+            };
+
+        let mut child = match spawn_res {
             Ok(c) => c,
             Err(e) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                append_log_line(&log_writer, "sys", &format!("spawn failed: {}", e)).await;
+                append_log_line(&log_writer, "sys", &e).await;
                 if cfg.max_restarts > 0 && consecutive_failures >= cfg.max_restarts {
                     append_log_line(
                         &log_writer,

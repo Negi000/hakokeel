@@ -23,12 +23,16 @@ impl StatePaths {
         let home = std::env::var_os("HAKOKEEL_HOME")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|s| !s.is_empty())
-                    .map(|h| PathBuf::from(h).join(".hakokeel"))
-            })
-            .unwrap_or_else(|| PathBuf::from("/tmp/.hakokeel"));
+            .or_else(|| resolve_user_home_dir().map(|h| h.join(".hakokeel")))
+            .unwrap_or_else(|| {
+                let uid = unsafe { libc::geteuid() };
+                let fallback = PathBuf::from(format!("/tmp/.hakokeel-{}", uid));
+                eprintln!(
+                    "warning: could not determine home directory; falling back to {}",
+                    fallback.display()
+                );
+                fallback
+            });
         Self::from_home(home)
     }
 
@@ -87,6 +91,107 @@ impl StatePaths {
     }
 }
 
+pub fn parse_passwd_home_for_uid(contents: &str, uid: u32) -> Option<PathBuf> {
+    let uid_str = uid.to_string();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split(':').collect();
+        if fields.len() >= 6 && fields[2] == uid_str && !fields[5].is_empty() {
+            return Some(PathBuf::from(fields[5]));
+        }
+    }
+    None
+}
+
+pub fn parse_passwd_username_for_uid(contents: &str, uid: u32) -> Option<String> {
+    let uid_str = uid.to_string();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split(':').collect();
+        if fields.len() >= 3 && fields[2] == uid_str && !fields[0].is_empty() {
+            return Some(fields[0].to_string());
+        }
+    }
+    None
+}
+
+fn getpwuid_lookup(uid: u32) -> Option<(Option<String>, Option<PathBuf>)> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buf_len = 1024usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len = buf_len.saturating_mul(2).min(65_536);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let name = if pwd.pw_name.is_null() {
+            None
+        } else {
+            let bytes = unsafe { CStr::from_ptr(pwd.pw_name).to_bytes() };
+            if bytes.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(bytes).into_owned())
+            }
+        };
+        let home = if pwd.pw_dir.is_null() {
+            None
+        } else {
+            let bytes = unsafe { CStr::from_ptr(pwd.pw_dir).to_bytes() };
+            if bytes.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+            }
+        };
+        return Some((name, home));
+    }
+}
+
+pub fn resolve_user_home_dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    let uid = unsafe { libc::geteuid() };
+    if let Some((_, Some(dir))) = getpwuid_lookup(uid) {
+        return Some(dir);
+    }
+    fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|s| parse_passwd_home_for_uid(&s, uid))
+}
+
+pub fn resolve_username_for_uid(uid: u32) -> Option<String> {
+    if let Some((Some(name), _)) = getpwuid_lookup(uid) {
+        return Some(name);
+    }
+    fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|s| parse_passwd_username_for_uid(&s, uid))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Config {
     #[serde(default)]
@@ -113,6 +218,8 @@ pub struct ProxyConfig {
     pub routes: BTreeMap<String, RouteConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supabase_api_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supabase_api_keys_file: Option<String>,
 }
 
 impl Default for ProxyConfig {
@@ -122,6 +229,7 @@ impl Default for ProxyConfig {
             listen: default_proxy_listen(),
             routes: BTreeMap::new(),
             supabase_api_keys: Vec::new(),
+            supabase_api_keys_file: None,
         }
     }
 }
@@ -184,6 +292,8 @@ pub struct ServiceConfig {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<String>,
     #[serde(default)]
     pub restart: RestartPolicy,
     #[serde(default = "default_restart_delay_ms")]
@@ -217,6 +327,7 @@ impl Default for ServiceConfig {
             command: String::new(),
             cwd: None,
             env: BTreeMap::new(),
+            env_file: None,
             restart: RestartPolicy::default(),
             restart_delay_ms: default_restart_delay_ms(),
             max_restart_delay_ms: default_max_restart_delay_ms(),
@@ -242,16 +353,45 @@ pub fn load_config(path: &Path) -> Result<Config> {
     Ok(cfg)
 }
 
+pub fn resolve_symlink_target(path: &Path) -> PathBuf {
+    let is_link = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_link {
+        return path.to_path_buf();
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let Ok(link_target) = fs::read_link(path) {
+        if link_target.is_absolute() {
+            return link_target;
+        }
+        if let Some(parent) = path.parent() {
+            return parent.join(link_target);
+        }
+        return link_target;
+    }
+    path.to_path_buf()
+}
+
 pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    let target = resolve_symlink_target(path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
     }
     let content = toml::to_string_pretty(cfg).context("failed to serialize config to TOML")?;
-    let tmp = path.with_extension("toml.tmp");
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hakokeel.toml");
+    let tmp = target.with_file_name(format!(".{}.tmp", file_name));
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -261,10 +401,165 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
             .with_context(|| format!("failed to write {}", tmp.display()))?;
         f.write_all(content.as_bytes())
             .with_context(|| format!("failed to write {}", tmp.display()))?;
+        drop(f);
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, path)
-        .with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()))?;
+    fs::rename(&tmp, &target)
+        .with_context(|| format!("failed to rename {} to {}", tmp.display(), target.display()))?;
     Ok(())
+}
+
+pub fn resolve_relative_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn unquote_env_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    trimmed.to_string()
+}
+
+pub fn parse_env_file(content: &str) -> Result<BTreeMap<String, String>> {
+    let mut vars = BTreeMap::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let (key, val) = body
+            .split_once('=')
+            .with_context(|| format!("invalid env file entry on line {}", idx + 1))?;
+        let key = key.trim();
+        if key.is_empty() {
+            anyhow::bail!("empty env variable name on line {}", idx + 1);
+        }
+        vars.insert(key.to_string(), unquote_env_value(val));
+    }
+    Ok(vars)
+}
+
+pub fn load_env_file(path: &Path) -> Result<BTreeMap<String, String>> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("failed to read env_file {}", path.display()))?;
+    parse_env_file(&content).with_context(|| format!("failed to parse env_file {}", path.display()))
+}
+
+pub fn format_env_file(vars: &BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    for (k, v) in vars {
+        let needs_quote = v.is_empty()
+            || v.chars().any(|c| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '#' | '$' | '\n' | '\r' | '\t')
+            });
+        if needs_quote {
+            let mut escaped = String::with_capacity(v.len());
+            for c in v.chars() {
+                match c {
+                    '\\' => escaped.push_str("\\\\"),
+                    '"' => escaped.push_str("\\\""),
+                    '\n' => escaped.push_str("\\n"),
+                    '\r' => escaped.push_str("\\r"),
+                    '\t' => escaped.push_str("\\t"),
+                    other => escaped.push(other),
+                }
+            }
+            out.push_str(&format!("{}=\"{}\"\n", k, escaped));
+        } else {
+            out.push_str(&format!("{}={}\n", k, v));
+        }
+    }
+    out
+}
+
+pub fn parse_api_keys_file(content: &str) -> Result<Vec<String>> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keys = Vec::new();
+    if trimmed.starts_with('{') {
+        let val: serde_json::Value =
+            serde_json::from_str(trimmed).context("invalid JSON in supabase_api_keys_file")?;
+        for field in ["anon_key", "service_role_key"] {
+            if let Some(s) = val.get(field).and_then(|v| v.as_str()) {
+                if !s.is_empty() && !keys.iter().any(|k| k == s) {
+                    keys.push(s.to_string());
+                }
+            }
+        }
+        if let Some(arr) = val.get("api_keys").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() && !keys.iter().any(|k| k == s) {
+                        keys.push(s.to_string());
+                    }
+                }
+            }
+        }
+        return Ok(keys);
+    }
+
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let body = l.strip_prefix("export ").map(str::trim_start).unwrap_or(l);
+        if let Some((k, v)) = body.split_once('=') {
+            let k = k.trim();
+            if k == "SUPABASE_ANON_KEY" || k == "SUPABASE_SERVICE_ROLE_KEY" {
+                let unquoted = unquote_env_value(v);
+                if !unquoted.is_empty() && !keys.iter().any(|x| x == &unquoted) {
+                    keys.push(unquoted);
+                }
+            }
+        } else if !keys.iter().any(|x| x == body) {
+            keys.push(body.to_string());
+        }
+    }
+    Ok(keys)
+}
+
+pub fn load_api_keys_file(path: &Path) -> Result<Vec<String>> {
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("failed to read supabase_api_keys_file {}", path.display()))?;
+    parse_api_keys_file(&content)
+        .with_context(|| format!("failed to parse supabase_api_keys_file {}", path.display()))
 }
 
 pub fn validate_service_name(name: &str) -> Result<()> {
@@ -511,5 +806,118 @@ mod tests {
         assert!(normalize_upstream_addr("127.0.0.1:3000/api").is_err());
         assert!(normalize_upstream_addr("127.0.0.1").is_err());
         assert!(normalize_upstream_addr("127.0.0.1:0").is_err());
+    }
+
+    #[test]
+    fn test_parse_passwd_helpers() {
+        let passwd = "\
+# comment
+malformed:line
+root:x:0:0:root:/root:/bin/bash
+negi:x:1000:1000:Negi,,,:/home/negi:/bin/bash
+emptyhome:x:1001:1001:::/usr/sbin/nologin
+";
+        assert_eq!(
+            parse_passwd_home_for_uid(passwd, 0),
+            Some(PathBuf::from("/root"))
+        );
+        assert_eq!(
+            parse_passwd_home_for_uid(passwd, 1000),
+            Some(PathBuf::from("/home/negi"))
+        );
+        assert_eq!(parse_passwd_home_for_uid(passwd, 1001), None);
+        assert_eq!(parse_passwd_home_for_uid(passwd, 9999), None);
+        assert_eq!(
+            parse_passwd_username_for_uid(passwd, 0),
+            Some("root".to_string())
+        );
+        assert_eq!(
+            parse_passwd_username_for_uid(passwd, 1000),
+            Some("negi".to_string())
+        );
+    }
+
+    #[test]
+    fn test_env_file_roundtrip_and_quoting() {
+        let mut vars = BTreeMap::new();
+        vars.insert("SIMPLE".to_string(), "value123".to_string());
+        vars.insert("WITH_SPACE".to_string(), "hello world".to_string());
+        vars.insert("WITH_SPECIAL".to_string(), "a\"b\\c$d#e\nf".to_string());
+        vars.insert("EMPTY".to_string(), String::new());
+
+        let formatted = format_env_file(&vars);
+        let parsed = parse_env_file(&formatted).unwrap();
+        assert_eq!(parsed, vars);
+
+        let extra = parse_env_file("# comment\nexport SINGLE='literal $val'\nKEY=a=b=c\n").unwrap();
+        assert_eq!(
+            extra.get("SINGLE").map(String::as_str),
+            Some("literal $val")
+        );
+        assert_eq!(extra.get("KEY").map(String::as_str), Some("a=b=c"));
+    }
+
+    #[test]
+    fn test_parse_api_keys_file_json_and_dotenv() {
+        let json = r#"{"anon_key":"k1","service_role_key":"k2","api_keys":["k2","k3"]}"#;
+        assert_eq!(
+            parse_api_keys_file(json).unwrap(),
+            vec!["k1".to_string(), "k2".to_string(), "k3".to_string()]
+        );
+
+        let dotenv = "\
+# comment
+SUPABASE_URL=http://127.0.0.1:18080
+SUPABASE_ANON_KEY=\"anon-v\"
+export SUPABASE_SERVICE_ROLE_KEY='svc-v'
+bare-key-1
+";
+        assert_eq!(
+            parse_api_keys_file(dotenv).unwrap(),
+            vec![
+                "anon-v".to_string(),
+                "svc-v".to_string(),
+                "bare-key-1".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn test_save_config_preserves_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = PathBuf::from(format!("/tmp/hakokeel-symlink-test-{}", nanos));
+        let real_dir = base.join("real");
+        let link_dir = base.join("link");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&link_dir).unwrap();
+
+        let real_cfg = real_dir.join("hakokeel.toml");
+        let link_cfg = link_dir.join("hakokeel.toml");
+        fs::write(&real_cfg, "").unwrap();
+        symlink(&real_cfg, &link_cfg).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.proxy.listen = "127.0.0.1:19090".to_string();
+        save_config(&link_cfg, &cfg).unwrap();
+
+        assert!(fs::symlink_metadata(&link_cfg)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link_cfg).unwrap(), real_cfg);
+        let mode = fs::metadata(&real_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            load_config(&link_cfg).unwrap().proxy.listen,
+            "127.0.0.1:19090"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

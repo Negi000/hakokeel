@@ -1,11 +1,12 @@
 use crate::config::{
     extract_listen_port, load_config, normalize_route_prefix, normalize_unit_name,
-    normalize_upstream_addr, sample_config_toml, save_config, validate_service_name, RestartPolicy,
-    RouteConfig, ServiceConfig, StatePaths,
+    normalize_upstream_addr, resolve_user_home_dir, sample_config_toml, save_config,
+    validate_service_name, RestartPolicy, RouteConfig, ServiceConfig, StatePaths,
 };
 use crate::daemon::{ensure_daemon_running, is_daemon_running, run_daemon, send_request};
 use crate::doctor::{self, format_bytes};
 use crate::protocol::{ProxyStatus, Request, ServiceStatus};
+use crate::systemd::SystemdUnitMode;
 use crate::tunnel::{
     ensure_cloudflared, extract_trycloudflare_url, fetch_request, TUNNEL_SERVICE_NAME,
 };
@@ -55,6 +56,12 @@ pub enum Commands {
         /// Readiness timeout in seconds
         #[arg(long, default_value_t = 30)]
         timeout_secs: u64,
+        /// Run the daemon in the foreground (ideal for systemd Type=simple)
+        #[arg(long)]
+        foreground: bool,
+        /// Start even if hakokeel.toml does not exist yet
+        #[arg(long)]
+        allow_empty: bool,
     },
     /// Register and start a supervised service
     Run {
@@ -78,6 +85,9 @@ pub enum Commands {
         /// Environment variable (KEY=VALUE), repeatable
         #[arg(long = "env")]
         envs: Vec<String>,
+        /// Load environment variables from a file (e.g. mode 0600 secrets file)
+        #[arg(long = "env-file")]
+        env_file: Option<String>,
         /// Wait until health_port accepts TCP connections
         #[arg(long)]
         wait_ready: bool,
@@ -176,6 +186,11 @@ pub enum Commands {
         disable: bool,
         #[arg(long, conflicts_with_all = ["enable", "disable"])]
         status: bool,
+    },
+    /// Generate, install, inspect, or remove a native systemd unit file
+    Systemd {
+        #[command(subcommand)]
+        action: SystemdCommands,
     },
     /// Check for or install the latest hakokeel release (SHA-256 verified)
     Update {
@@ -288,6 +303,61 @@ pub enum SupabaseCommands {
     },
 }
 
+#[derive(Subcommand)]
+pub enum SystemdCommands {
+    /// Print the generated systemd unit file to stdout without modifying the system
+    Print {
+        /// Unit name (without or with .service suffix)
+        #[arg(long, default_value = "hakokeel")]
+        name: String,
+        /// Service mode: simple (recommended) or oneshot
+        #[arg(long, value_enum, default_value_t = SystemdUnitMode::Simple)]
+        mode: SystemdUnitMode,
+        /// Generate a systemd --user unit
+        #[arg(long)]
+        user: bool,
+        /// Extra mount point path to include in RequiresMountsFor= (repeatable)
+        #[arg(long = "requires-mount")]
+        requires_mounts: Vec<PathBuf>,
+    },
+    /// Install, reload, and enable the systemd unit file
+    Install {
+        /// Unit name (without or with .service suffix)
+        #[arg(long, default_value = "hakokeel")]
+        name: String,
+        /// Service mode: simple (recommended) or oneshot
+        #[arg(long, value_enum, default_value_t = SystemdUnitMode::Simple)]
+        mode: SystemdUnitMode,
+        /// Install as a systemd --user unit
+        #[arg(long)]
+        user: bool,
+        /// Extra mount point path to include in RequiresMountsFor= (repeatable)
+        #[arg(long = "requires-mount")]
+        requires_mounts: Vec<PathBuf>,
+        /// Also start the unit immediately (`systemctl enable --now`)
+        #[arg(long)]
+        now: bool,
+    },
+    /// Disable, stop, and remove the installed systemd unit file
+    Uninstall {
+        /// Unit name (without or with .service suffix)
+        #[arg(long, default_value = "hakokeel")]
+        name: String,
+        /// Target the systemd --user unit
+        #[arg(long)]
+        user: bool,
+    },
+    /// Show whether the systemd unit is installed, enabled, and active
+    Status {
+        /// Unit name (without or with .service suffix)
+        #[arg(long, default_value = "hakokeel")]
+        name: String,
+        /// Target the systemd --user unit
+        #[arg(long)]
+        user: bool,
+    },
+}
+
 pub fn run_entrypoint() -> Result<()> {
     let argv0 = std::env::args().next().unwrap_or_default();
     let prog_name = Path::new(&argv0)
@@ -328,7 +398,31 @@ pub fn run_entrypoint() -> Result<()> {
         Commands::Up {
             wait_ready,
             timeout_secs,
+            foreground,
+            allow_empty,
         } => {
+            if !paths.config.exists() && !allow_empty {
+                anyhow::bail!(
+                    "config file not found: {}\nCreate one with `hakokeel init`, register a service with `hakokeel run` / `hakokeel supabase up`, pass `--allow-empty`, or set HAKOKEEL_HOME.",
+                    paths.config.display()
+                );
+            }
+            if foreground {
+                if is_daemon_running(&paths) {
+                    anyhow::bail!(
+                        "hakokeel daemon is already running for {} (socket: {})",
+                        paths.home.display(),
+                        paths.sock.display()
+                    );
+                }
+                if wait_ready {
+                    eprintln!(
+                        "note: --wait-ready is ignored with --foreground; daemon runs until SIGTERM/SIGINT"
+                    );
+                }
+                run_daemon(paths)?;
+                return Ok(());
+            }
             ensure_daemon_running(&paths)?;
             let resp = send_request(&paths, &Request::Reload)?;
             if !resp.ok {
@@ -350,6 +444,7 @@ pub fn run_entrypoint() -> Result<()> {
             max_restarts,
             health_check_interval_secs,
             envs,
+            env_file,
             wait_ready,
             timeout_secs,
             command,
@@ -372,6 +467,7 @@ pub fn run_entrypoint() -> Result<()> {
                     command: cmd_str,
                     cwd,
                     env: env_map,
+                    env_file,
                     restart,
                     restart_delay_ms: 2000,
                     max_restarts,
@@ -409,7 +505,13 @@ pub fn run_entrypoint() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&services)?);
             } else {
                 let tunnel_url = read_active_tunnel_url(&paths, &services);
-                print_status_table(&services, daemon_up, proxy.as_ref(), tunnel_url.as_deref());
+                print_status_table(
+                    &paths,
+                    &services,
+                    daemon_up,
+                    proxy.as_ref(),
+                    tunnel_url.as_deref(),
+                );
             }
         }
         Commands::Start {
@@ -550,6 +652,11 @@ pub fn run_entrypoint() -> Result<()> {
             if enable {
                 set_autostart(&profile, true)?;
                 println!("enabled hakokeel autostart in {}", profile.display());
+                if Path::new("/run/systemd/system").exists() {
+                    println!(
+                        "note: systemd is available on this host; for reliable boot-time startup (even without login), consider `hakokeel systemd install`."
+                    );
+                }
             } else if disable {
                 set_autostart(&profile, false)?;
                 println!("disabled hakokeel autostart in {}", profile.display());
@@ -563,6 +670,31 @@ pub fn run_entrypoint() -> Result<()> {
                 );
             }
         }
+        Commands::Systemd { action } => match action {
+            SystemdCommands::Print {
+                name,
+                mode,
+                user,
+                requires_mounts,
+            } => {
+                crate::systemd::print_unit(&paths, &name, mode, user, &requires_mounts)?;
+            }
+            SystemdCommands::Install {
+                name,
+                mode,
+                user,
+                requires_mounts,
+                now,
+            } => {
+                crate::systemd::install_unit(&paths, &name, mode, user, &requires_mounts, now)?;
+            }
+            SystemdCommands::Uninstall { name, user } => {
+                crate::systemd::uninstall_unit(&name, user)?;
+            }
+            SystemdCommands::Status { name, user } => {
+                crate::systemd::status_unit(&name, user)?;
+            }
+        },
         Commands::Update {
             check,
             json,
@@ -608,7 +740,7 @@ pub fn run_entrypoint() -> Result<()> {
                                     std::thread::sleep(Duration::from_millis(100));
                                 }
                                 let st = std::process::Command::new(&binary_path)
-                                    .arg("up")
+                                    .args(["up", "--allow-empty"])
                                     .status()
                                     .context("failed to restart updated hakokeel daemon")?;
                                 if !st.success() {
@@ -1106,7 +1238,13 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
                 }
             } else {
                 let tunnel_url = read_active_tunnel_url(&paths, &svcs);
-                print_status_table(&svcs, running, proxy.as_ref(), tunnel_url.as_deref());
+                print_status_table(
+                    &paths,
+                    &svcs,
+                    running,
+                    proxy.as_ref(),
+                    tunnel_url.as_deref(),
+                );
                 Ok(if running { 0 } else { 3 })
             }
         }
@@ -1120,7 +1258,13 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
             };
             refresh_service_memory(&mut svcs);
             let tunnel_url = read_active_tunnel_url(&paths, &svcs);
-            print_status_table(&svcs, running, proxy.as_ref(), tunnel_url.as_deref());
+            print_status_table(
+                &paths,
+                &svcs,
+                running,
+                proxy.as_ref(),
+                tunnel_url.as_deref(),
+            );
             Ok(0)
         }
         other => {
@@ -1165,13 +1309,25 @@ fn print_systemctl_unit(svc: &ServiceStatus) {
 }
 
 fn print_status_table(
+    paths: &StatePaths,
     services: &[ServiceStatus],
     daemon_up: bool,
     proxy: Option<&ProxyStatus>,
     tunnel_url: Option<&str>,
 ) {
     if !daemon_up {
-        println!("hakokeel daemon is not running.");
+        let uid = unsafe { libc::geteuid() };
+        println!(
+            "hakokeel daemon is not running (state: {}, uid: {}).",
+            paths.home.display(),
+            uid
+        );
+        if !paths.config.exists() {
+            println!(
+                "hint: no config found at {}; if hakokeel runs under another user (e.g. root), re-run as that user or set HAKOKEEL_HOME.",
+                paths.config.display()
+            );
+        }
         return;
     }
     if let Some(p) = proxy {
@@ -1195,7 +1351,10 @@ fn print_status_table(
         println!("Tunnel : {}", url);
     }
     if services.is_empty() {
-        println!("No services registered. Use `hakokeel run <name> -- <cmd>` to add one.");
+        println!(
+            "No services registered in {}. Use `hakokeel run <name> -- <cmd>` to add one.",
+            paths.config.display()
+        );
         return;
     }
     println!(
@@ -1321,8 +1480,9 @@ fn show_logs(log_path: &Path, lines: usize, follow: bool) -> Result<()> {
 }
 
 fn profile_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME environment variable is not set")?;
-    Ok(PathBuf::from(home).join(".profile"))
+    let home = resolve_user_home_dir()
+        .context("could not determine home directory (HOME unset and passwd lookup failed)")?;
+    Ok(home.join(".profile"))
 }
 
 fn is_autostart_enabled(profile: &Path) -> bool {

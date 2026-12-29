@@ -1,7 +1,7 @@
 use crate::cli::build_command_string;
 use crate::config::{
-    extract_listen_port, load_config, save_config, RestartPolicy, RouteConfig, ServiceConfig,
-    StatePaths,
+    extract_listen_port, format_env_file, load_config, resolve_symlink_target, save_config,
+    RestartPolicy, RouteConfig, ServiceConfig, StatePaths,
 };
 use crate::daemon::{ensure_daemon_running, is_daemon_running, send_request};
 use crate::protocol::{Request, ServiceStatus};
@@ -13,10 +13,10 @@ use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -247,16 +247,28 @@ pub fn load_or_create_secrets(paths: &StatePaths) -> Result<SupabaseSecrets> {
 }
 
 fn write_secret_file(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let target = resolve_symlink_target(path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
-    let tmp = path.with_extension("tmp");
-    let mut f = File::create(&tmp)?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp = target.with_file_name(format!(".{}.tmp", file_name));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
     f.write_all(content.as_bytes())?;
     f.flush()?;
     drop(f);
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, path)?;
+    fs::rename(&tmp, &target)?;
     Ok(())
 }
 
@@ -480,6 +492,52 @@ fn run_apt_install(pkgs: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn disable_default_system_postgres_service(pg_ver: u32) {
+    if !Path::new("/run/systemd/system").exists() {
+        return;
+    }
+    let enabled = Command::new("systemctl")
+        .args(["is-enabled", "--quiet", "postgresql"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let active = Command::new("systemctl")
+        .args(["is-active", "--quiet", "postgresql"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !enabled && !active {
+        return;
+    }
+    match Command::new("systemctl")
+        .args(["disable", "--now", "postgresql"])
+        .status()
+    {
+        Ok(status) if status.success() => {
+            if pg_ver > 0 {
+                let _ = Command::new("systemctl")
+                    .args(["stop", &format!("postgresql@{}-main", pg_ver)])
+                    .status();
+            }
+            eprintln!(
+                "disabled default system postgresql.service (port 5432) created by apt; hakokeel manages its own isolated cluster."
+            );
+        }
+        Ok(status) => {
+            eprintln!(
+                "warning: failed to disable default postgresql.service ({}); run 'systemctl disable --now postgresql' if you do not need the system cluster.",
+                status
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: could not run systemctl to disable default postgresql.service: {}; run 'systemctl disable --now postgresql' if you do not need the system cluster.",
+                e
+            );
+        }
+    }
+}
+
 fn ensure_supabase_binaries(
     paths: &StatePaths,
     with_pgvector: bool,
@@ -498,6 +556,8 @@ fn ensure_supabase_binaries(
                 run_apt_install(&["postgresql", "postgresql-client"])?;
                 let (ver, bins) = find_postgres_bins()
                     .context("PostgreSQL binaries still not found after apt-get install")?;
+                // Only disable the default cluster when hakokeel itself just installed PostgreSQL.
+                disable_default_system_postgres_service(ver);
                 if with_pgvector {
                     let pkg = if ver > 0 {
                         format!("postgresql-{}-pgvector", ver)
@@ -1034,7 +1094,13 @@ NOTIFY pgrst, 'reload schema';
 "#;
     run_psql_sql(&pg_bins, &layout, secrets.pg_port, post_sql, true)?;
 
-    // Register Auth & PostgREST and wire Kong-compatible gateway routes.
+    // Register Auth & PostgREST with secrets kept in 0600 files under supabase/.
+    let auth_env_path = paths.supabase_dir.join("auth.env");
+    write_secret_file(&auth_env_path, &format_env_file(&auth_env))?;
+    let rest_env = build_rest_env(&secrets);
+    let rest_env_path = paths.supabase_dir.join("rest.env");
+    write_secret_file(&rest_env_path, &format_env_file(&rest_env))?;
+
     let mut cfg = load_config(&paths.config)?;
     cfg.services.insert(
         AUTH_SERVICE.to_string(),
@@ -1044,7 +1110,8 @@ NOTIFY pgrst, 'reload schema';
                 "serve".into(),
             ]),
             cwd: None,
-            env: auth_env,
+            env: BTreeMap::new(),
+            env_file: Some(auth_env_path.to_string_lossy().into_owned()),
             restart: RestartPolicy::Always,
             restart_delay_ms: 2000,
             autostart: true,
@@ -1059,7 +1126,8 @@ NOTIFY pgrst, 'reload schema';
         ServiceConfig {
             command: build_command_string(&[pgrst_bin.to_string_lossy().into_owned()]),
             cwd: None,
-            env: build_rest_env(&secrets),
+            env: BTreeMap::new(),
+            env_file: Some(rest_env_path.to_string_lossy().into_owned()),
             restart: RestartPolicy::Always,
             restart_delay_ms: 2000,
             autostart: true,
@@ -1069,7 +1137,8 @@ NOTIFY pgrst, 'reload schema';
     );
 
     cfg.proxy.enabled = true;
-    cfg.proxy.supabase_api_keys = vec![secrets.anon_key.clone(), secrets.service_role_key.clone()];
+    cfg.proxy.supabase_api_keys.clear();
+    cfg.proxy.supabase_api_keys_file = Some(secrets_path(paths).to_string_lossy().into_owned());
     cfg.proxy.routes.insert(
         "/rest/v1".to_string(),
         RouteConfig {
@@ -1245,6 +1314,19 @@ pub fn supabase_keys(paths: &StatePaths, env_fmt: bool, json_fmt: bool) -> Resul
     Ok(())
 }
 
+fn build_supabase_sql_payload(sql: &str) -> Result<String> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("SQL input is empty");
+    }
+    if trimmed.ends_with(';') {
+        Ok(format!("{}\nNOTIFY pgrst, 'reload schema';\n", trimmed))
+    } else {
+        // Place ';' on its own line so a trailing '-- comment' cannot swallow it.
+        Ok(format!("{}\n;\nNOTIFY pgrst, 'reload schema';\n", trimmed))
+    }
+}
+
 pub fn supabase_sql(
     paths: &StatePaths,
     query: Option<String>,
@@ -1261,7 +1343,7 @@ pub fn supabase_sql(
         _ => anyhow::bail!("specify either a SQL query string or -f <file.sql>"),
     };
 
-    let full_sql = format!("{}\nNOTIFY pgrst, 'reload schema';\n", sql.trim());
+    let full_sql = build_supabase_sql_payload(&sql)?;
     run_psql_sql(&pg_bins, &layout, secrets.pg_port, &full_sql, true)?;
     Ok(())
 }
@@ -1285,6 +1367,7 @@ pub fn supabase_down(paths: &StatePaths, purge: bool) -> Result<()> {
     cfg.proxy.routes.remove("/rest/v1");
     cfg.proxy.routes.remove("/auth/v1");
     cfg.proxy.supabase_api_keys.clear();
+    cfg.proxy.supabase_api_keys_file = None;
     save_config(&paths.config, &cfg)?;
 
     if is_daemon_running(paths) {
@@ -1434,5 +1517,22 @@ mod tests {
         assert_eq!(v, 17);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_build_supabase_sql_payload() {
+        assert_eq!(
+            build_supabase_sql_payload("select 1 as probe").unwrap(),
+            "select 1 as probe\n;\nNOTIFY pgrst, 'reload schema';\n"
+        );
+        assert_eq!(
+            build_supabase_sql_payload("  select 1;  ").unwrap(),
+            "select 1;\nNOTIFY pgrst, 'reload schema';\n"
+        );
+        assert_eq!(
+            build_supabase_sql_payload("select 1 -- trailing comment").unwrap(),
+            "select 1 -- trailing comment\n;\nNOTIFY pgrst, 'reload schema';\n"
+        );
+        assert!(build_supabase_sql_payload("   \n\t ").is_err());
     }
 }

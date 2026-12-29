@@ -5,6 +5,7 @@ mod doctor;
 mod protocol;
 mod proxy;
 mod supabase;
+mod systemd;
 mod tui;
 mod tunnel;
 mod update;
