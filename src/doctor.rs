@@ -1,3 +1,7 @@
+use crate::cli::format_uptime;
+use crate::config::StatePaths;
+use crate::daemon::{is_daemon_running, send_request};
+use crate::protocol::{inspect_daemon_state, DaemonInspection, Request};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::ffi::CStr;
@@ -25,6 +29,7 @@ pub struct SystemReport {
     pub cpu_host_parallelism: Option<usize>,
     pub capabilities: Capabilities,
     pub listening_tcp_ports: Vec<u16>,
+    pub daemon: DaemonInspection,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -117,6 +122,17 @@ pub fn collect_report() -> SystemReport {
         }
     }
 
+    let paths = StatePaths::resolve();
+    let daemon_running = is_daemon_running(&paths);
+    let daemon_info = if daemon_running {
+        send_request(&paths, &Request::Status)
+            .ok()
+            .and_then(|r| r.daemon)
+    } else {
+        None
+    };
+    let daemon = inspect_daemon_state(&paths, daemon_running, daemon_info.as_ref());
+
     SystemReport {
         os_pretty_name,
         sysname,
@@ -145,6 +161,7 @@ pub fn collect_report() -> SystemReport {
             unprivileged_userns,
         },
         listening_tcp_ports: ports.into_iter().collect(),
+        daemon,
     }
 }
 
@@ -274,6 +291,40 @@ pub fn format_report(r: &SystemReport) -> String {
             .map(|p| p.to_string())
             .collect();
         out.push_str(&format!("{}\n", list.join(", ")));
+    }
+
+    out.push_str("\n--- Daemon ---\n");
+    out.push_str(&format!("Binary version : v{}\n", r.daemon.binary_version));
+    if r.daemon.running {
+        let ver_label = r
+            .daemon
+            .daemon_version
+            .as_deref()
+            .map(|v| format!("v{}", v))
+            .unwrap_or_else(|| "<0.6.5".to_string());
+        let pid_label = r
+            .daemon
+            .daemon_pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let up_label = r
+            .daemon
+            .daemon_uptime_secs
+            .map(format_uptime)
+            .unwrap_or_else(|| "-".to_string());
+        if r.daemon.restart_required {
+            out.push_str(&format!(
+                "Daemon status  : running ({}, pid={}, up={}) [WARN: restart required to apply v{}]\n",
+                ver_label, pid_label, up_label, r.daemon.binary_version
+            ));
+        } else {
+            out.push_str(&format!(
+                "Daemon status  : running ({}, pid={}, up={})\n",
+                ver_label, pid_label, up_label
+            ));
+        }
+    } else {
+        out.push_str("Daemon status  : stopped\n");
     }
 
     out

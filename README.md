@@ -161,7 +161,8 @@ hakokeel update --restart      # 置換後にデーモンも再起動
 - **Phase 6 / v0.6.0（完了）**: セキュリティハードニング・OSS 公開基盤整備（CI / Release / ライセンス / 日英ドキュメント）
 - **v0.6.1–v0.6.2（完了）**: デーモン生存性強化（`panic = "unwind"`・本番 `unwrap` ゼロ・指数バックオフ・稼働中 TCP ヘルスチェック・孫プロセス `SIGTERM` 清掃）・`hakokeel` へ改名
 - **v0.6.3（完了）**: 実戦記録 #1 反映（プロセスツリー PSS/RSS メモリ集計・cgroup v2 working-set / cache 分離表示・更新検知＆SHA-256 自己アップデート `hakokeel update` / TUI `U`・原子的 `install.sh`）
-- **v0.6.4（現在）**: 実機 systemd 稼働レポート反映（`HOME` 未設定時の passwd 解決＆設定不在エラー・`supabase sql` 末尾 `;` 自動補完・`hakokeel systemd` & `up --foreground`・apt 既定 `postgresql.service` 自動停止・`env_file` / `supabase_api_keys_file` 分離・`save_config` シンボリックリンク保持）
+- **v0.6.4（完了）**: 実機 systemd 稼働レポート反映（`HOME` 未設定時の passwd 解決＆設定不在エラー・`supabase sql` 末尾 `;` 自動補完・`hakokeel systemd` & `up --foreground`・apt 既定 `postgresql.service` 自動停止・`env_file` / `supabase_api_keys_file` 分離・`save_config` シンボリックリンク保持）
+- **v0.6.5（現在）**: 信頼性強化（旧 daemon バージョン／再起動要否の可視化・`depends_on` 依存順起動＆逆順停止・`stop_signal = "SIGINT"` ＋プロセスツリー停止による PostgreSQL 正常終了・`SIGKILL` 移行ログ・`ready` / `starting` 状態表示）
 
 ## ライセンス
 

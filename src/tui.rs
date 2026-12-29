@@ -5,7 +5,10 @@ use crate::doctor::{
     collect_report, format_bytes, parse_cgroup_cpu_max, parse_cgroup_memory_max,
     parse_cgroup_memory_stat, parse_meminfo_total_bytes,
 };
-use crate::protocol::{read_rss_bytes, ProxyStatus, Request, ServiceStatus};
+use crate::protocol::{
+    display_service_state, inspect_daemon_state, read_rss_bytes, ProxyStatus, Request,
+    ServiceStatus,
+};
 use crate::tunnel::TUNNEL_SERVICE_NAME;
 use anyhow::Result;
 use ratatui::backend::{CrosstermBackend, TestBackend};
@@ -313,6 +316,10 @@ pub fn compute_cgroup_cpu_sample(
 pub struct TuiApp {
     pub env_tag: String,
     pub daemon_up: bool,
+    pub daemon_version: Option<String>,
+    pub daemon_pid: Option<u32>,
+    pub daemon_uptime_secs: Option<u64>,
+    pub daemon_restart_required: bool,
     pub services: Vec<ServiceStatus>,
     pub proxy: Option<ProxyStatus>,
     pub tunnel_url: Option<String>,
@@ -338,6 +345,10 @@ impl TuiApp {
         Self {
             env_tag,
             daemon_up: false,
+            daemon_version: None,
+            daemon_pid: None,
+            daemon_uptime_secs: None,
+            daemon_restart_required: false,
             services: Vec::new(),
             proxy: None,
             tunnel_url: None,
@@ -370,11 +381,34 @@ impl TuiApp {
         self.daemon_up = daemon_up;
         if daemon_up {
             if let Ok(resp) = send_request(paths, &Request::Status) {
+                let insp = inspect_daemon_state(paths, true, resp.daemon.as_ref());
+                self.daemon_version = insp.daemon_version;
+                self.daemon_pid = insp.daemon_pid;
+                self.daemon_uptime_secs = insp.daemon_uptime_secs;
+                self.daemon_restart_required = insp.restart_required;
+
                 let mut services = resp.services.unwrap_or_default();
                 for s in &mut services {
                     if s.state == "running" {
                         if let Some(pid) = s.pid {
                             s.rss_bytes = read_rss_bytes(pid).or(s.rss_bytes);
+                        }
+                        if s.ready.is_none() {
+                            if let Some(port) = s.health_port {
+                                let addr = format!("127.0.0.1:{}", port);
+                                let ok = addr
+                                    .parse()
+                                    .ok()
+                                    .map(|sa| {
+                                        std::net::TcpStream::connect_timeout(
+                                            &sa,
+                                            Duration::from_millis(120),
+                                        )
+                                        .is_ok()
+                                    })
+                                    .unwrap_or(false);
+                                s.ready = Some(ok);
+                            }
                         }
                     }
                 }
@@ -382,6 +416,10 @@ impl TuiApp {
                 self.proxy = resp.proxy;
             }
         } else {
+            self.daemon_version = None;
+            self.daemon_pid = None;
+            self.daemon_uptime_secs = None;
+            self.daemon_restart_required = false;
             self.services.clear();
             self.proxy = load_config(&paths.config).ok().map(|cfg| ProxyStatus {
                 enabled: cfg.proxy.enabled,
@@ -753,7 +791,10 @@ pub fn draw_ui(frame: &mut Frame, app: &mut TuiApp) {
         return;
     }
 
-    let header_h = if app.tunnel_url.is_some() || app.available_update.is_some() {
+    let header_h = if app.tunnel_url.is_some()
+        || app.available_update.is_some()
+        || app.daemon_restart_required
+    {
         3
     } else {
         2
@@ -776,12 +817,33 @@ pub fn draw_ui(frame: &mut Frame, app: &mut TuiApp) {
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let daemon_span = if app.daemon_up {
-        Span::styled(
-            "online",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )
+        if app.daemon_restart_required {
+            let ver = app
+                .daemon_version
+                .as_deref()
+                .map(|v| format!("v{}", v))
+                .unwrap_or_else(|| "<0.6.5".to_string());
+            Span::styled(
+                format!("{} (restart required)", ver),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if let Some(ref ver) = app.daemon_version {
+            Span::styled(
+                format!("v{}", ver),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                "online",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }
     } else {
         Span::styled(
             "offline",
@@ -824,9 +886,30 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
     ];
     let mut lines = vec![Line::from(header_spans)];
 
-    if app.tunnel_url.is_some() || app.available_update.is_some() {
+    if app.tunnel_url.is_some() || app.available_update.is_some() || app.daemon_restart_required {
         let mut second = Vec::new();
+        if app.daemon_restart_required {
+            let pid = app
+                .daemon_pid
+                .map(|p| format!("pid={}", p))
+                .unwrap_or_else(|| "pid=?".to_string());
+            second.push(Span::raw(" "));
+            second.push(Span::styled(
+                format!(
+                    " ! daemon restart required ({}) -> apply v{} ",
+                    pid,
+                    env!("CARGO_PKG_VERSION")
+                ),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         if let Some(ref url) = app.tunnel_url {
+            if !second.is_empty() {
+                second.push(Span::raw("  "));
+            }
             second.push(Span::raw(" tunnel: "));
             second.push(Span::styled(
                 url.clone(),
@@ -984,9 +1067,10 @@ fn draw_services_table(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
         .services
         .iter()
         .map(|s| {
-            let state_style = match s.state.as_str() {
-                "running" => Style::default().fg(Color::Green),
-                "backoff" => Style::default().fg(Color::Yellow),
+            let state_label = display_service_state(s);
+            let state_style = match state_label {
+                "ready" | "running" => Style::default().fg(Color::Green),
+                "starting" | "backoff" => Style::default().fg(Color::Yellow),
                 "failed" => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                 "exited" => Style::default().fg(Color::Red),
                 _ => Style::default().fg(Color::DarkGray),
@@ -1010,7 +1094,7 @@ fn draw_services_table(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
 
             Row::new(vec![
                 Span::raw(s.name.clone()),
-                Span::styled(s.state.clone(), state_style),
+                Span::styled(state_label.to_string(), state_style),
                 Span::raw(pid),
                 Span::raw(up),
                 Span::raw(s.restarts.to_string()),
@@ -1229,6 +1313,7 @@ oom_group_kill 0
         app.services.push(ServiceStatus {
             name: "demo-ai".to_string(),
             state: "running".to_string(),
+            ready: Some(true),
             pid: Some(418),
             uptime_secs: Some(65),
             restarts: 0,

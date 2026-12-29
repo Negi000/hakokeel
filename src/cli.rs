@@ -1,11 +1,14 @@
 use crate::config::{
     extract_listen_port, load_config, normalize_route_prefix, normalize_unit_name,
     normalize_upstream_addr, resolve_user_home_dir, sample_config_toml, save_config,
-    validate_service_name, RestartPolicy, RouteConfig, ServiceConfig, StatePaths,
+    validate_service_name, RestartPolicy, RouteConfig, ServiceConfig, StatePaths, StopSignal,
 };
 use crate::daemon::{ensure_daemon_running, is_daemon_running, run_daemon, send_request};
 use crate::doctor::{self, format_bytes};
-use crate::protocol::{ProxyStatus, Request, ServiceStatus};
+use crate::protocol::{
+    display_service_state, inspect_daemon_state, DaemonInspection, ProxyStatus, Request,
+    ServiceStatus,
+};
 use crate::systemd::SystemdUnitMode;
 use crate::tunnel::{
     ensure_cloudflared, extract_trycloudflare_url, fetch_request, TUNNEL_SERVICE_NAME,
@@ -88,6 +91,15 @@ pub enum Commands {
         /// Load environment variables from a file (e.g. mode 0600 secrets file)
         #[arg(long = "env-file")]
         env_file: Option<String>,
+        /// Service name this service depends on (repeatable)
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+        /// Signal sent for graceful stop (sigterm, sigint, sigquit)
+        #[arg(long = "stop-signal", value_enum, default_value_t = StopSignal::Sigterm)]
+        stop_signal: StopSignal,
+        /// Seconds to wait after stop-signal before escalating to SIGKILL
+        #[arg(long = "stop-timeout-secs", default_value_t = 10)]
+        stop_timeout_secs: u64,
         /// Wait until health_port accepts TCP connections
         #[arg(long)]
         wait_ready: bool,
@@ -445,6 +457,9 @@ pub fn run_entrypoint() -> Result<()> {
             health_check_interval_secs,
             envs,
             env_file,
+            depends_on,
+            stop_signal,
+            stop_timeout_secs,
             wait_ready,
             timeout_secs,
             command,
@@ -468,12 +483,15 @@ pub fn run_entrypoint() -> Result<()> {
                     cwd,
                     env: env_map,
                     env_file,
+                    depends_on,
                     restart,
                     restart_delay_ms: 2000,
                     max_restarts,
                     autostart: true,
                     health_port,
                     health_check_interval_secs,
+                    stop_signal,
+                    stop_timeout_secs,
                     ..ServiceConfig::default()
                 },
             );
@@ -494,21 +512,32 @@ pub fn run_entrypoint() -> Result<()> {
         }
         Commands::Status { json } => {
             let daemon_up = is_daemon_running(&paths);
-            let (mut services, proxy) = if daemon_up {
+            let (daemon_raw, mut services, proxy) = if daemon_up {
                 let resp = send_request(&paths, &Request::Status)?;
-                (resp.services.unwrap_or_default(), resp.proxy)
+                (resp.daemon, resp.services.unwrap_or_default(), resp.proxy)
             } else {
-                (Vec::new(), None)
+                (None, Vec::new(), None)
             };
+            let daemon_insp = inspect_daemon_state(&paths, daemon_up, daemon_raw.as_ref());
             refresh_service_memory(&mut services);
             if json {
-                println!("{}", serde_json::to_string_pretty(&services)?);
+                let payload = StatusJsonOutput {
+                    daemon_running: daemon_insp.running,
+                    binary_version: daemon_insp.binary_version,
+                    daemon_version: daemon_insp.daemon_version,
+                    daemon_pid: daemon_insp.daemon_pid,
+                    daemon_uptime_secs: daemon_insp.daemon_uptime_secs,
+                    restart_required: daemon_insp.restart_required,
+                    proxy,
+                    services,
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 let tunnel_url = read_active_tunnel_url(&paths, &services);
                 print_status_table(
                     &paths,
+                    &daemon_insp,
                     &services,
-                    daemon_up,
                     proxy.as_ref(),
                     tunnel_url.as_deref(),
                 );
@@ -638,7 +667,7 @@ pub fn run_entrypoint() -> Result<()> {
                 anyhow::bail!("{}", resp.message);
             }
             println!("{}", resp.message);
-            let deadline = Instant::now() + Duration::from_secs(9);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while Instant::now() < deadline && is_daemon_running(&paths) {
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -735,7 +764,7 @@ pub fn run_entrypoint() -> Result<()> {
                         if is_daemon_running(&paths) {
                             if restart {
                                 let _ = send_request(&paths, &Request::Shutdown);
-                                let deadline = Instant::now() + Duration::from_secs(9);
+                                let deadline = Instant::now() + Duration::from_secs(30);
                                 while Instant::now() < deadline && is_daemon_running(&paths) {
                                     std::thread::sleep(Duration::from_millis(100));
                                 }
@@ -748,8 +777,20 @@ pub fn run_entrypoint() -> Result<()> {
                                 }
                             } else {
                                 println!(
-                                    "note: running daemon keeps existing services uninterrupted; run 'hakokeel down && hakokeel up' (or 'hakokeel update --restart') when ready to reload the daemon."
+                                    "note: running daemon is still on {} (existing services were kept uninterrupted).",
+                                    from
                                 );
+                                if Path::new("/run/systemd/system").exists() {
+                                    println!(
+                                        "      to apply {} to the daemon, run: systemctl restart hakokeel  (or: hakokeel down && hakokeel up)",
+                                        to
+                                    );
+                                } else {
+                                    println!(
+                                        "      to apply {} to the daemon, run: hakokeel down && hakokeel up  (or: hakokeel update --restart --force)",
+                                        to
+                                    );
+                                }
                             }
                         }
                     }
@@ -1220,12 +1261,13 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
         }
         "status" => {
             let running = is_daemon_running(&paths);
-            let (mut svcs, proxy) = if running {
+            let (daemon_raw, mut svcs, proxy) = if running {
                 let resp = send_request(&paths, &Request::Status)?;
-                (resp.services.unwrap_or_default(), resp.proxy)
+                (resp.daemon, resp.services.unwrap_or_default(), resp.proxy)
             } else {
-                (Vec::new(), None)
+                (None, Vec::new(), None)
             };
+            let daemon_insp = inspect_daemon_state(&paths, running, daemon_raw.as_ref());
             refresh_service_memory(&mut svcs);
             if let Some(raw_unit) = positional.get(1) {
                 let unit = normalize_unit_name(raw_unit);
@@ -1240,8 +1282,8 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
                 let tunnel_url = read_active_tunnel_url(&paths, &svcs);
                 print_status_table(
                     &paths,
+                    &daemon_insp,
                     &svcs,
-                    running,
                     proxy.as_ref(),
                     tunnel_url.as_deref(),
                 );
@@ -1250,18 +1292,19 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
         }
         "list-units" => {
             let running = is_daemon_running(&paths);
-            let (mut svcs, proxy) = if running {
+            let (daemon_raw, mut svcs, proxy) = if running {
                 let resp = send_request(&paths, &Request::Status)?;
-                (resp.services.unwrap_or_default(), resp.proxy)
+                (resp.daemon, resp.services.unwrap_or_default(), resp.proxy)
             } else {
-                (Vec::new(), None)
+                (None, Vec::new(), None)
             };
+            let daemon_insp = inspect_daemon_state(&paths, running, daemon_raw.as_ref());
             refresh_service_memory(&mut svcs);
             let tunnel_url = read_active_tunnel_url(&paths, &svcs);
             print_status_table(
                 &paths,
+                &daemon_insp,
                 &svcs,
-                running,
                 proxy.as_ref(),
                 tunnel_url.as_deref(),
             );
@@ -1274,11 +1317,37 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
     }
 }
 
+#[derive(serde::Serialize)]
+struct StatusJsonOutput {
+    daemon_running: bool,
+    binary_version: String,
+    daemon_version: Option<String>,
+    daemon_pid: Option<u32>,
+    daemon_uptime_secs: Option<u64>,
+    restart_required: bool,
+    proxy: Option<ProxyStatus>,
+    services: Vec<ServiceStatus>,
+}
+
 fn refresh_service_memory(services: &mut [ServiceStatus]) {
     for s in services.iter_mut() {
         if s.state == "running" {
             if let Some(pid) = s.pid {
                 s.rss_bytes = crate::protocol::read_rss_bytes(pid).or(s.rss_bytes);
+            }
+            // Fallback probe for older (<0.6.5) daemons that did not populate `ready`.
+            if s.ready.is_none() {
+                if let Some(port) = s.health_port {
+                    let addr = format!("127.0.0.1:{}", port);
+                    let ok = addr
+                        .parse()
+                        .ok()
+                        .map(|sa| {
+                            TcpStream::connect_timeout(&sa, Duration::from_millis(120)).is_ok()
+                        })
+                        .unwrap_or(false);
+                    s.ready = Some(ok);
+                }
             }
         }
     }
@@ -1286,7 +1355,11 @@ fn refresh_service_memory(services: &mut [ServiceStatus]) {
 
 fn print_systemctl_unit(svc: &ServiceStatus) {
     let active_label = match svc.state.as_str() {
-        "running" => "active (running)",
+        "running" => match svc.ready {
+            Some(true) => "active (ready)",
+            Some(false) => "activating (starting)",
+            None => "active (running)",
+        },
         "backoff" => "activating (auto-restart)",
         "failed" => "failed (start-limit-hit)",
         "stopped" => "inactive (dead)",
@@ -1310,12 +1383,12 @@ fn print_systemctl_unit(svc: &ServiceStatus) {
 
 fn print_status_table(
     paths: &StatePaths,
+    daemon: &DaemonInspection,
     services: &[ServiceStatus],
-    daemon_up: bool,
     proxy: Option<&ProxyStatus>,
     tunnel_url: Option<&str>,
 ) {
-    if !daemon_up {
+    if !daemon.running {
         let uid = unsafe { libc::geteuid() };
         println!(
             "hakokeel daemon is not running (state: {}, uid: {}).",
@@ -1329,6 +1402,30 @@ fn print_status_table(
             );
         }
         return;
+    }
+    let daemon_ver = daemon
+        .daemon_version
+        .as_deref()
+        .map(|v| format!("v{}", v))
+        .unwrap_or_else(|| "<0.6.5".to_string());
+    let daemon_pid = daemon
+        .daemon_pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let daemon_up_str = daemon
+        .daemon_uptime_secs
+        .map(format_uptime)
+        .unwrap_or_else(|| "-".to_string());
+    if daemon.restart_required {
+        println!(
+            "Daemon : {} (pid={}, up={}) [WARN: restart required to apply v{}]",
+            daemon_ver, daemon_pid, daemon_up_str, daemon.binary_version
+        );
+    } else {
+        println!(
+            "Daemon : {} (pid={}, up={})",
+            daemon_ver, daemon_pid, daemon_up_str
+        );
     }
     if let Some(p) = proxy {
         if p.enabled {
@@ -1362,6 +1459,7 @@ fn print_status_table(
         "NAME", "STATE", "PID", "UPTIME", "RESTARTS", "MEM(TREE)", "PORT"
     );
     for s in services {
+        let state_label = display_service_state(s);
         let pid = s
             .pid
             .map(|p| p.to_string())
@@ -1380,7 +1478,7 @@ fn print_status_table(
             .unwrap_or_else(|| "-".to_string());
         println!(
             "{:<18} {:<10} {:<8} {:<9} {:<9} {:<12} {:<6}",
-            s.name, s.state, pid, uptime, s.restarts, mem, port
+            s.name, state_label, pid, uptime, s.restarts, mem, port
         );
     }
 }

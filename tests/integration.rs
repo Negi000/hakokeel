@@ -48,8 +48,13 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
         .output()
         .unwrap();
     assert!(status_out.status.success());
-    let svcs: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
-    let svc = &svcs[0];
+    let payload: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(payload["daemon_running"], true);
+    assert_eq!(payload["daemon_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(payload["binary_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(payload["restart_required"], false);
+    assert!(payload["daemon_pid"].as_u64().unwrap() > 0);
+    let svc = &payload["services"][0];
     assert_eq!(svc["name"], "test-worker");
     assert_eq!(svc["state"], "running");
     let pid1 = svc["pid"].as_u64().unwrap() as i32;
@@ -79,8 +84,8 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
         .args(["status", "--json"])
         .output()
         .unwrap();
-    let svcs2: serde_json::Value = serde_json::from_slice(&status_after.stdout).unwrap();
-    let svc2 = &svcs2[0];
+    let payload2: serde_json::Value = serde_json::from_slice(&status_after.stdout).unwrap();
+    let svc2 = &payload2["services"][0];
     assert_eq!(svc2["state"], "running");
     assert_eq!(svc2["restarts"].as_u64().unwrap(), 1);
     let pid2 = svc2["pid"].as_u64().unwrap() as i32;
@@ -154,7 +159,8 @@ autostart = true
             .args(["status", "--json"])
             .output()
             .unwrap();
-        let svcs: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+        let svcs = &payload["services"];
         if svcs[0]["state"] == "failed" {
             reached_failed = true;
             restarts_at_failed = svcs[0]["restarts"].as_u64().unwrap();
@@ -171,7 +177,8 @@ autostart = true
         .args(["status", "--json"])
         .output()
         .unwrap();
-    let svcs_later: serde_json::Value = serde_json::from_slice(&st_later.stdout).unwrap();
+    let payload_later: serde_json::Value = serde_json::from_slice(&st_later.stdout).unwrap();
+    let svcs_later = &payload_later["services"];
     assert_eq!(svcs_later[0]["state"], "failed");
     assert_eq!(svcs_later[0]["restarts"].as_u64().unwrap(), 2);
 
@@ -201,7 +208,9 @@ autostart = true
         .args(["status", "--json"])
         .output()
         .unwrap();
-    let svcs_reload: serde_json::Value = serde_json::from_slice(&st_after_reload.stdout).unwrap();
+    let payload_reload: serde_json::Value =
+        serde_json::from_slice(&st_after_reload.stdout).unwrap();
+    let svcs_reload = &payload_reload["services"];
     assert_eq!(
         svcs_reload[0]["state"], "failed",
         "reload must not auto-start a failed service"
@@ -219,7 +228,8 @@ autostart = true
         .args(["status", "--json"])
         .output()
         .unwrap();
-    let svcs_fixed: serde_json::Value = serde_json::from_slice(&st_fixed.stdout).unwrap();
+    let payload_fixed: serde_json::Value = serde_json::from_slice(&st_fixed.stdout).unwrap();
+    let svcs_fixed = &payload_fixed["services"];
     assert_eq!(svcs_fixed[0]["state"], "running");
     assert!(svcs_fixed[0]["pid"].as_u64().unwrap() > 0);
 
@@ -305,7 +315,8 @@ autostart = true
         .args(["status", "--json"])
         .output()
         .unwrap();
-    let svcs1: serde_json::Value = serde_json::from_slice(&st1.stdout).unwrap();
+    let payload1: serde_json::Value = serde_json::from_slice(&st1.stdout).unwrap();
+    let svcs1 = &payload1["services"];
     let pid1 = svcs1[0]["pid"].as_u64().unwrap();
 
     let mut restarted = false;
@@ -316,7 +327,8 @@ autostart = true
             .args(["status", "--json"])
             .output()
             .unwrap();
-        let svcs: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+        let svcs = &payload["services"];
         if svcs[0]["restarts"].as_u64().unwrap_or(0) >= 1 && svcs[0]["state"] == "running" {
             let pid2 = svcs[0]["pid"].as_u64().unwrap();
             assert_ne!(pid1, pid2);
@@ -459,8 +471,8 @@ fn test_up_foreground_exits_cleanly_on_sigterm() {
             .output()
             .unwrap();
         if st.status.success() {
-            if let Ok(svcs) = serde_json::from_slice::<serde_json::Value>(&st.stdout) {
-                if svcs
+            if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&st.stdout) {
+                if payload["services"]
                     .as_array()
                     .and_then(|a| a.first())
                     .and_then(|s| s["state"].as_str())
@@ -568,4 +580,201 @@ fn test_home_unset_resolves_via_passwd_in_systemd_print() {
         "expected passwd-resolved HOME/.hakokeel, got unit:\n{}",
         unit
     );
+}
+
+#[test]
+fn test_dependency_order_ready_start_and_sigint_reverse_stop() {
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
+    let home = temp_home("dep-order");
+    let events_file = home.join("events.log");
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let db_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let db_script = home.join("fake_db.py");
+    fs::write(
+        &db_script,
+        format!(
+            r#"import signal, socket, sys, time
+events = {events:?}
+def record(msg):
+    with open(events, "a") as f:
+        f.write(msg + "\n")
+def on_int(signum, frame):
+    record("db_stop_sigint")
+    sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+time.sleep(0.4)
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", {port}))
+s.listen(8)
+record("db_ready")
+while True:
+    time.sleep(0.2)
+"#,
+            events = events_file.to_string_lossy(),
+            port = db_port
+        ),
+    )
+    .unwrap();
+
+    let app_script = home.join("fake_app.py");
+    fs::write(
+        &app_script,
+        format!(
+            r#"import signal, sys, time
+events = {events:?}
+def record(msg):
+    with open(events, "a") as f:
+        f.write(msg + "\n")
+def on_term(signum, frame):
+    record("app_stop_sigterm")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+record("app_started")
+while True:
+    time.sleep(0.2)
+"#,
+            events = events_file.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // Name `aaa-app` lexicographically BEFORE `zzz-db` so only depends_on can enforce ordering.
+    let cfg = format!(
+        r#"
+[proxy]
+enabled = false
+
+[services.aaa-app]
+command = "exec python3 {app}"
+depends_on = ["zzz-db"]
+restart = "never"
+autostart = true
+
+[services.zzz-db]
+command = "exec python3 {db}"
+health_port = {port}
+health_check_interval_secs = 1
+health_start_grace_secs = 10
+stop_signal = "SIGINT"
+stop_timeout_secs = 5
+restart = "never"
+autostart = true
+"#,
+        app = app_script.display(),
+        db = db_script.display(),
+        port = db_port
+    );
+    fs::write(home.join("hakokeel.toml"), cfg).unwrap();
+
+    let up = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["up"])
+        .output()
+        .unwrap();
+    assert!(
+        up.status.success(),
+        "up failed: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+
+    // Wait for zzz-db to report ready=true AND aaa-app Python process to finish startup.
+    let mut ready_seen = false;
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(150));
+        let st = Command::new(bin)
+            .env("HAKOKEEL_HOME", &home)
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+        let events_now = fs::read_to_string(&events_file).unwrap_or_default();
+        if let Some(arr) = payload["services"].as_array() {
+            let db_ok = arr
+                .iter()
+                .any(|s| s["name"] == "zzz-db" && s["ready"] == true);
+            let app_ok = arr
+                .iter()
+                .any(|s| s["name"] == "aaa-app" && s["state"] == "running");
+            if db_ok && app_ok && events_now.contains("app_started") {
+                ready_seen = true;
+                break;
+            }
+        }
+    }
+    assert!(ready_seen, "expected zzz-db ready=true and aaa-app started");
+
+    let down = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["down"])
+        .output()
+        .unwrap();
+    assert!(down.status.success());
+
+    let events: Vec<String> = fs::read_to_string(&events_file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            "db_ready".to_string(),
+            "app_started".to_string(),
+            "app_stop_sigterm".to_string(),
+            "db_stop_sigint".to_string(),
+        ],
+        "unexpected lifecycle event order: {:?}",
+        events
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn test_stop_timeout_escalates_to_sigkill_and_logs() {
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
+    let home = temp_home("sigkill-log");
+
+    let cfg = r#"
+[proxy]
+enabled = false
+
+[services.stubborn]
+command = "trap '' TERM; while true; do sleep 0.2; done"
+restart = "never"
+stop_timeout_secs = 1
+autostart = true
+"#;
+    fs::write(home.join("hakokeel.toml"), cfg).unwrap();
+
+    let up = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["up"])
+        .output()
+        .unwrap();
+    assert!(up.status.success());
+    std::thread::sleep(Duration::from_millis(300));
+
+    let stop = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["stop", "stubborn"])
+        .output()
+        .unwrap();
+    assert!(stop.status.success());
+
+    let logs = fs::read_to_string(home.join("logs/stubborn.log")).unwrap_or_default();
+    assert!(
+        logs.contains("escalating to SIGKILL"),
+        "expected SIGKILL escalation log, got:\n{}",
+        logs
+    );
+
+    let _ = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["down"])
+        .output();
+    let _ = fs::remove_dir_all(&home);
 }

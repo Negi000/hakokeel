@@ -285,6 +285,44 @@ fn default_health_start_grace_secs() -> u64 {
     30
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ValueEnum)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum StopSignal {
+    #[default]
+    #[serde(alias = "term", alias = "sigterm", alias = "SIGTERM")]
+    Sigterm,
+    #[serde(alias = "int", alias = "sigint", alias = "SIGINT")]
+    Sigint,
+    #[serde(alias = "quit", alias = "sigquit", alias = "SIGQUIT")]
+    Sigquit,
+}
+
+impl StopSignal {
+    pub fn as_libc_signal(self) -> i32 {
+        match self {
+            StopSignal::Sigterm => libc::SIGTERM,
+            StopSignal::Sigint => libc::SIGINT,
+            StopSignal::Sigquit => libc::SIGQUIT,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StopSignal::Sigterm => "SIGTERM",
+            StopSignal::Sigint => "SIGINT",
+            StopSignal::Sigquit => "SIGQUIT",
+        }
+    }
+}
+
+fn is_default_stop_signal(sig: &StopSignal) -> bool {
+    *sig == StopSignal::Sigterm
+}
+
+fn default_stop_timeout_secs() -> u64 {
+    10
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServiceConfig {
     pub command: String,
@@ -294,6 +332,8 @@ pub struct ServiceConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     #[serde(default)]
     pub restart: RestartPolicy,
     #[serde(default = "default_restart_delay_ms")]
@@ -319,6 +359,12 @@ pub struct ServiceConfig {
     /// Grace period after spawn before runtime health-check failures count.
     #[serde(default = "default_health_start_grace_secs")]
     pub health_start_grace_secs: u64,
+    /// Signal used for graceful stop (e.g. SIGINT for PostgreSQL fast shutdown).
+    #[serde(default, skip_serializing_if = "is_default_stop_signal")]
+    pub stop_signal: StopSignal,
+    /// Seconds to wait after stop_signal before escalating to SIGKILL.
+    #[serde(default = "default_stop_timeout_secs")]
+    pub stop_timeout_secs: u64,
 }
 
 impl Default for ServiceConfig {
@@ -328,6 +374,7 @@ impl Default for ServiceConfig {
             cwd: None,
             env: BTreeMap::new(),
             env_file: None,
+            depends_on: Vec::new(),
             restart: RestartPolicy::default(),
             restart_delay_ms: default_restart_delay_ms(),
             max_restart_delay_ms: default_max_restart_delay_ms(),
@@ -338,8 +385,49 @@ impl Default for ServiceConfig {
             health_check_interval_secs: default_health_check_interval_secs(),
             health_check_retries: default_health_check_retries(),
             health_start_grace_secs: default_health_start_grace_secs(),
+            stop_signal: StopSignal::Sigterm,
+            stop_timeout_secs: default_stop_timeout_secs(),
         }
     }
+}
+
+/// Returns service names in deterministic dependency-first start order.
+/// Unknown dependencies are ignored and cycles are broken in lexicographical order.
+/// Shutdown order is simply the reverse of this vector.
+pub fn topological_start_order(services: &BTreeMap<String, ServiceConfig>) -> Vec<String> {
+    use std::collections::BTreeSet;
+
+    let mut visited = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    let mut order = Vec::with_capacity(services.len());
+
+    fn visit(
+        name: &str,
+        services: &BTreeMap<String, ServiceConfig>,
+        visited: &mut BTreeSet<String>,
+        visiting: &mut BTreeSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if visited.contains(name) || !visiting.insert(name.to_string()) {
+            return;
+        }
+        if let Some(cfg) = services.get(name) {
+            for dep in &cfg.depends_on {
+                if dep != name && services.contains_key(dep) {
+                    visit(dep, services, visited, visiting, order);
+                }
+            }
+        }
+        visiting.remove(name);
+        if visited.insert(name.to_string()) {
+            order.push(name.to_string());
+        }
+    }
+
+    for name in services.keys() {
+        visit(name, services, &mut visited, &mut visiting, &mut order);
+    }
+    order
 }
 
 pub fn load_config(path: &Path) -> Result<Config> {
@@ -919,5 +1007,56 @@ bare-key-1
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_topological_start_order_and_stop_signal() {
+        let mut svcs = BTreeMap::new();
+        svcs.insert(
+            "supabase-auth".to_string(),
+            ServiceConfig {
+                command: "auth".to_string(),
+                depends_on: vec!["supabase-db".to_string()],
+                ..ServiceConfig::default()
+            },
+        );
+        svcs.insert(
+            "supabase-rest".to_string(),
+            ServiceConfig {
+                command: "rest".to_string(),
+                depends_on: vec!["supabase-db".to_string()],
+                ..ServiceConfig::default()
+            },
+        );
+        svcs.insert(
+            "supabase-db".to_string(),
+            ServiceConfig {
+                command: "db".to_string(),
+                stop_signal: StopSignal::Sigint,
+                stop_timeout_secs: 15,
+                ..ServiceConfig::default()
+            },
+        );
+        svcs.insert(
+            "app".to_string(),
+            ServiceConfig {
+                command: "app".to_string(),
+                depends_on: vec!["supabase-rest".to_string(), "missing".to_string()],
+                ..ServiceConfig::default()
+            },
+        );
+
+        let order = topological_start_order(&svcs);
+        let pos = |k: &str| order.iter().position(|x| x == k).unwrap();
+        assert!(pos("supabase-db") < pos("supabase-auth"));
+        assert!(pos("supabase-db") < pos("supabase-rest"));
+        assert!(pos("supabase-rest") < pos("app"));
+
+        let toml_in = "command = \"pg\"\nstop_signal = \"sigint\"\nstop_timeout_secs = 20\n";
+        let parsed: ServiceConfig = toml::from_str(toml_in).unwrap();
+        assert_eq!(parsed.stop_signal, StopSignal::Sigint);
+        assert_eq!(parsed.stop_timeout_secs, 20);
+        let ser = toml::to_string(&parsed).unwrap();
+        assert!(ser.contains("stop_signal = \"SIGINT\""));
     }
 }

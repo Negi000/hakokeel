@@ -16,10 +16,19 @@ pub enum Request {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonInfo {
+    pub version: String,
+    pub pid: u32,
+    pub uptime_secs: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceStatus>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -31,6 +40,7 @@ impl Response {
         Self {
             ok: true,
             message: message.into(),
+            daemon: None,
             services: None,
             proxy: None,
         }
@@ -40,6 +50,7 @@ impl Response {
         Self {
             ok: false,
             message: message.into(),
+            daemon: None,
             services: None,
             proxy: None,
         }
@@ -47,12 +58,14 @@ impl Response {
 
     pub fn with_status(
         message: impl Into<String>,
+        daemon: DaemonInfo,
         services: Vec<ServiceStatus>,
         proxy: ProxyStatus,
     ) -> Self {
         Self {
             ok: true,
             message: message.into(),
+            daemon: Some(daemon),
             services: Some(services),
             proxy: Some(proxy),
         }
@@ -73,6 +86,8 @@ pub struct ProxyStatus {
 pub struct ServiceStatus {
     pub name: String,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
     pub pid: Option<u32>,
     pub uptime_secs: Option<u64>,
     pub restarts: u32,
@@ -147,10 +162,9 @@ pub fn collect_descendant_and_pgrp_pids(root_pid: u32, procs: &[(u32, u32, u32)]
     set.into_iter().collect()
 }
 
-/// Measures memory usage across a service's entire process tree (descendants + process group).
-/// Prefers kernel PSS (`smaps_rollup`) to avoid double-counting shared pages (e.g. Postgres workers),
-/// falling back to `statm` RSS per PID when `smaps_rollup` is unreadable.
-pub fn read_rss_bytes(pid: u32) -> Option<u64> {
+/// Scans `/proc` and returns all PIDs in `root_pid`'s process group or descendant tree
+/// (including grandchildren in a new session such as `su` -> `postgres`).
+pub fn list_process_tree_pids(root_pid: u32) -> Vec<u32> {
     let mut procs = Vec::new();
     if let Ok(entries) = fs::read_dir("/proc") {
         for entry in entries.flatten() {
@@ -165,8 +179,14 @@ pub fn read_rss_bytes(pid: u32) -> Option<u64> {
             }
         }
     }
+    collect_descendant_and_pgrp_pids(root_pid, &procs)
+}
 
-    let pids = collect_descendant_and_pgrp_pids(pid, &procs);
+/// Measures memory usage across a service's entire process tree (descendants + process group).
+/// Prefers kernel PSS (`smaps_rollup`) to avoid double-counting shared pages (e.g. Postgres workers),
+/// falling back to `statm` RSS per PID when `smaps_rollup` is unreadable.
+pub fn read_rss_bytes(pid: u32) -> Option<u64> {
+    let pids = list_process_tree_pids(pid);
     if pids.is_empty() {
         return read_single_pid_mem_bytes(pid);
     }
@@ -183,6 +203,78 @@ pub fn read_rss_bytes(pid: u32) -> Option<u64> {
         Some(total)
     } else {
         None
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonInspection {
+    pub running: bool,
+    pub binary_version: String,
+    pub daemon_version: Option<String>,
+    pub daemon_pid: Option<u32>,
+    pub daemon_uptime_secs: Option<u64>,
+    pub restart_required: bool,
+}
+
+fn is_proc_exe_deleted(pid: u32) -> bool {
+    fs::read_link(format!("/proc/{}/exe", pid))
+        .ok()
+        .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+        .unwrap_or(false)
+}
+
+/// Compares the running daemon metadata (and `/proc/<pid>/exe`) against the current CLI binary.
+pub fn inspect_daemon_state(
+    paths: &crate::config::StatePaths,
+    running: bool,
+    daemon: Option<&DaemonInfo>,
+) -> DaemonInspection {
+    let binary_version = env!("CARGO_PKG_VERSION").to_string();
+    if !running {
+        return DaemonInspection {
+            running: false,
+            binary_version,
+            daemon_version: None,
+            daemon_pid: None,
+            daemon_uptime_secs: None,
+            restart_required: false,
+        };
+    }
+
+    let daemon_pid = daemon.map(|d| d.pid).or_else(|| {
+        fs::read_to_string(&paths.daemon_pid)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+    });
+    let daemon_version = daemon.map(|d| d.version.clone());
+    let daemon_uptime_secs = daemon.map(|d| d.uptime_secs);
+    let exe_deleted = daemon_pid.map(is_proc_exe_deleted).unwrap_or(false);
+    let version_mismatch = match daemon_version.as_deref() {
+        Some(v) => v != binary_version,
+        // Running daemon didn't report a version field -> older (<0.6.5) daemon.
+        None => true,
+    };
+
+    DaemonInspection {
+        running: true,
+        binary_version,
+        daemon_version,
+        daemon_pid,
+        daemon_uptime_secs,
+        restart_required: exe_deleted || version_mismatch,
+    }
+}
+
+/// Returns the human-readable state label distinguishing `ready` and `starting` when `health_port` is set.
+pub fn display_service_state(svc: &ServiceStatus) -> &str {
+    if svc.state == "running" {
+        match svc.ready {
+            Some(true) => "ready",
+            Some(false) => "starting",
+            None => "running",
+        }
+    } else {
+        svc.state.as_str()
     }
 }
 
@@ -225,5 +317,60 @@ Shared_Clean:       8192 kB
             vec![100, 101, 102, 103]
         );
         assert!(collect_descendant_and_pgrp_pids(9999, &procs).is_empty());
+    }
+
+    #[test]
+    fn test_inspect_daemon_state_and_display_state() {
+        let paths = crate::config::StatePaths::from_home(std::path::PathBuf::from(
+            "/tmp/hakokeel-proto-unit-nonexistent",
+        ));
+        let stopped = inspect_daemon_state(&paths, false, None);
+        assert!(!stopped.running);
+        assert!(!stopped.restart_required);
+
+        let old_daemon = inspect_daemon_state(&paths, true, None);
+        assert!(old_daemon.running);
+        assert!(old_daemon.restart_required);
+
+        let mismatch = inspect_daemon_state(
+            &paths,
+            true,
+            Some(&DaemonInfo {
+                version: "0.6.2".to_string(),
+                pid: 999_999_999,
+                uptime_secs: 42,
+            }),
+        );
+        assert!(mismatch.restart_required);
+        assert_eq!(mismatch.daemon_version.as_deref(), Some("0.6.2"));
+
+        let matched = inspect_daemon_state(
+            &paths,
+            true,
+            Some(&DaemonInfo {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: 999_999_999,
+                uptime_secs: 10,
+            }),
+        );
+        assert!(!matched.restart_required);
+
+        let mut svc = ServiceStatus {
+            name: "db".to_string(),
+            state: "running".to_string(),
+            ready: Some(false),
+            pid: Some(1),
+            uptime_secs: Some(1),
+            restarts: 0,
+            last_exit_code: None,
+            rss_bytes: None,
+            health_port: Some(15432),
+            command: "pg".to_string(),
+        };
+        assert_eq!(display_service_state(&svc), "starting");
+        svc.ready = Some(true);
+        assert_eq!(display_service_state(&svc), "ready");
+        svc.ready = None;
+        assert_eq!(display_service_state(&svc), "running");
     }
 }

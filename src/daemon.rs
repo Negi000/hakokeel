@@ -1,8 +1,10 @@
 use crate::config::{
-    load_config, load_env_file, resolve_relative_path, resolve_user_home_dir, ServiceConfig,
-    StatePaths,
+    load_config, load_env_file, resolve_relative_path, resolve_user_home_dir,
+    topological_start_order, ServiceConfig, StatePaths, StopSignal,
 };
-use crate::protocol::{read_rss_bytes, Request, Response, ServiceStatus};
+use crate::protocol::{
+    list_process_tree_pids, read_rss_bytes, DaemonInfo, Request, Response, ServiceStatus,
+};
 use crate::proxy::{ProxyRuntime, SharedProxyRuntime};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -34,6 +36,7 @@ enum LoopSignal {
 struct RuntimeService {
     config: ServiceConfig,
     state: String,
+    ready: Option<bool>,
     pid: Option<u32>,
     started_at: Option<Instant>,
     restarts: u32,
@@ -47,6 +50,7 @@ impl RuntimeService {
         Self {
             config,
             state: "stopped".to_string(),
+            ready: None,
             pid: None,
             started_at: None,
             restarts: 0,
@@ -74,9 +78,15 @@ impl RuntimeService {
         } else {
             None
         };
+        let ready = if self.state == "running" {
+            self.ready
+        } else {
+            None
+        };
         ServiceStatus {
             name: name.to_string(),
             state: self.state.clone(),
+            ready,
             pid: self.pid,
             uptime_secs,
             restarts: self.restarts,
@@ -90,6 +100,7 @@ impl RuntimeService {
 
 struct DaemonState {
     paths: StatePaths,
+    started_at: Instant,
     services: BTreeMap<String, Arc<Mutex<RuntimeService>>>,
     proxy: SharedProxyRuntime,
 }
@@ -213,6 +224,7 @@ async fn daemon_main(paths: StatePaths) -> Result<()> {
 
     let state = Arc::new(Mutex::new(DaemonState {
         paths: paths.clone(),
+        started_at: Instant::now(),
         services: BTreeMap::new(),
         proxy: Arc::new(Mutex::new(ProxyRuntime::new())),
     }));
@@ -367,16 +379,63 @@ async fn process_request(
         },
         Request::Status => {
             let list = collect_statuses(state).await;
-            let proxy = {
+            let (proxy, started_at) = {
                 let guard = state.lock().await;
-                Arc::clone(&guard.proxy)
+                (Arc::clone(&guard.proxy), guard.started_at)
             };
             let proxy_status = proxy.lock().await.status();
-            Response::with_status("ok", list, proxy_status)
+            let daemon_info = DaemonInfo {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: std::process::id(),
+                uptime_secs: started_at.elapsed().as_secs(),
+            };
+            Response::with_status("ok", daemon_info, list, proxy_status)
         }
         Request::Shutdown => {
             let _ = shutdown_tx.send(true);
             Response::ok("daemon shutting down")
+        }
+    }
+}
+
+async fn wait_for_dependencies_ready(
+    state: &Arc<Mutex<DaemonState>>,
+    service_name: &str,
+    depends_on: &[String],
+) {
+    for dep_name in depends_on {
+        if dep_name == service_name {
+            continue;
+        }
+        let dep_entry = {
+            let guard = state.lock().await;
+            guard.services.get(dep_name).cloned()
+        };
+        let Some(dep_entry) = dep_entry else {
+            continue;
+        };
+        let (has_health_port, grace_secs) = {
+            let rt = dep_entry.lock().await;
+            (
+                rt.config.health_port.is_some(),
+                rt.config.health_start_grace_secs.clamp(1, 30),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(grace_secs);
+        while Instant::now() < deadline {
+            let (is_ready, is_failed) = {
+                let rt = dep_entry.lock().await;
+                let ok = if has_health_port {
+                    rt.state == "running" && rt.ready == Some(true)
+                } else {
+                    rt.state == "running"
+                };
+                (ok, rt.state == "failed" || rt.state == "stopped")
+            };
+            if is_ready || is_failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -396,10 +455,14 @@ async fn reload_services(state: &Arc<Mutex<DaemonState>>, start_autostart: bool)
 
     let mut started = 0usize;
     let mut to_start = Vec::new();
+    let ordered_names = topological_start_order(&cfg.services);
 
     {
         let mut guard = state.lock().await;
-        for (name, svc_cfg) in &cfg.services {
+        for name in &ordered_names {
+            let Some(svc_cfg) = cfg.services.get(name) else {
+                continue;
+            };
             if let Some(entry) = guard.services.get(name) {
                 let mut rt = entry.lock().await;
                 rt.config = svc_cfg.clone();
@@ -424,6 +487,11 @@ async fn reload_services(state: &Arc<Mutex<DaemonState>>, start_autostart: bool)
     }
 
     for name in to_start {
+        if let Some(svc_cfg) = cfg.services.get(&name) {
+            if !svc_cfg.depends_on.is_empty() {
+                wait_for_dependencies_ready(state, &name, &svc_cfg.depends_on).await;
+            }
+        }
         if start_service(state, &name, false).await.is_ok() {
             started += 1;
         }
@@ -546,28 +614,46 @@ async fn remove_service(state: &Arc<Mutex<DaemonState>>, name: &str) -> Result<S
 }
 
 async fn stop_all_services(state: &Arc<Mutex<DaemonState>>) {
-    let entries: Vec<Arc<Mutex<RuntimeService>>> = {
+    let entries_by_name: Vec<(String, Arc<Mutex<RuntimeService>>)> = {
         let guard = state.lock().await;
-        guard.services.values().cloned().collect()
+        guard
+            .services
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect()
     };
-    for entry in entries {
-        stop_entry(&entry).await;
+    let mut cfg_map = BTreeMap::new();
+    for (name, entry) in &entries_by_name {
+        let rt = entry.lock().await;
+        cfg_map.insert(name.clone(), rt.config.clone());
+    }
+    let mut stop_order = topological_start_order(&cfg_map);
+    stop_order.reverse();
+
+    let lookup: BTreeMap<String, Arc<Mutex<RuntimeService>>> =
+        entries_by_name.into_iter().collect();
+    for name in stop_order {
+        if let Some(entry) = lookup.get(&name) {
+            stop_entry(entry).await;
+        }
     }
 }
 
 async fn stop_entry(entry: &Arc<Mutex<RuntimeService>>) {
-    let (stop_tx, task) = {
+    let (stop_tx, task, wait_secs) = {
         let mut rt = entry.lock().await;
-        (rt.stop_tx.take(), rt.task.take())
+        let timeout = rt.config.stop_timeout_secs.max(1).saturating_add(4);
+        (rt.stop_tx.take(), rt.task.take(), timeout)
     };
     if let Some(tx) = stop_tx {
         let _ = tx.send(LoopSignal::Stop);
     }
     if let Some(handle) = task {
-        let _ = tokio::time::timeout(Duration::from_secs(8), handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(wait_secs), handle).await;
     }
     let mut rt = entry.lock().await;
     rt.state = "stopped".to_string();
+    rt.ready = None;
     rt.pid = None;
     rt.started_at = None;
 }
@@ -608,35 +694,59 @@ async fn probe_tcp_localhost(port: u16) -> bool {
 }
 
 async fn monitor_health_port(
+    entry: Arc<Mutex<RuntimeService>>,
     port: Option<u16>,
     interval_secs: u64,
     start_grace_secs: u64,
     max_failures: u32,
 ) {
-    let (Some(port), true, true) = (port, interval_secs > 0, max_failures > 0) else {
+    let Some(port) = port else {
         std::future::pending::<()>().await;
         return;
     };
-    let interval = Duration::from_secs(interval_secs);
-    let grace_deadline = Instant::now() + Duration::from_secs(start_grace_secs);
-    let grace_step = interval.min(Duration::from_secs(1));
 
-    // Startup grace phase: wait until port accepts TCP or grace window elapses.
+    let grace_deadline = Instant::now() + Duration::from_secs(start_grace_secs.max(1));
+    let grace_step = if interval_secs > 0 {
+        Duration::from_secs(interval_secs).min(Duration::from_millis(500))
+    } else {
+        Duration::from_millis(250)
+    };
+
+    // Startup grace phase: mark ready as soon as TCP connects.
     while Instant::now() < grace_deadline {
         if probe_tcp_localhost(port).await {
+            let mut rt = entry.lock().await;
+            rt.ready = Some(true);
             break;
         }
         tokio::time::sleep(grace_step).await;
     }
 
+    // If runtime restart probing is disabled, keep updating ready passively on slow cadence.
+    if interval_secs == 0 || max_failures == 0 {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let ok = probe_tcp_localhost(port).await;
+            let mut rt = entry.lock().await;
+            rt.ready = Some(ok);
+        }
+    }
+
+    let interval = Duration::from_secs(interval_secs);
     // Steady-state phase: consecutive failed probes trigger restart.
     let mut failures: u32 = 0;
     loop {
         tokio::time::sleep(interval).await;
         if probe_tcp_localhost(port).await {
             failures = 0;
+            let mut rt = entry.lock().await;
+            rt.ready = Some(true);
         } else {
             failures = failures.saturating_add(1);
+            {
+                let mut rt = entry.lock().await;
+                rt.ready = Some(false);
+            }
             if failures >= max_failures {
                 return;
             }
@@ -769,6 +879,7 @@ async fn supervise_service(
         {
             let mut rt = entry.lock().await;
             rt.state = "running".to_string();
+            rt.ready = cfg.health_port.map(|_| false);
             rt.pid = Some(pid);
             rt.started_at = Some(run_started);
         }
@@ -795,6 +906,7 @@ async fn supervise_service(
         let mut stopped_by_user = false;
         let mut unhealthy = false;
         let health_fut = monitor_health_port(
+            Arc::clone(&entry),
             cfg.health_port,
             cfg.health_check_interval_secs,
             cfg.health_start_grace_secs,
@@ -817,13 +929,29 @@ async fn supervise_service(
                     ),
                 )
                 .await;
-                terminate_child(pid, &mut child).await;
+                terminate_child(
+                    &name,
+                    pid,
+                    &mut child,
+                    cfg.stop_signal,
+                    cfg.stop_timeout_secs,
+                    &log_writer,
+                )
+                .await;
                 None
             }
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() == LoopSignal::Stop {
                     stopped_by_user = true;
-                    terminate_child(pid, &mut child).await;
+                    terminate_child(
+                        &name,
+                        pid,
+                        &mut child,
+                        cfg.stop_signal,
+                        cfg.stop_timeout_secs,
+                        &log_writer,
+                    )
+                    .await;
                 }
                 None
             }
@@ -852,6 +980,7 @@ async fn supervise_service(
             .await;
             let mut rt = entry.lock().await;
             rt.state = "stopped".to_string();
+            rt.ready = None;
             rt.pid = None;
             rt.started_at = None;
             break;
@@ -897,6 +1026,7 @@ async fn supervise_service(
         {
             let mut rt = entry.lock().await;
             rt.last_exit_code = code;
+            rt.ready = None;
             rt.pid = None;
             rt.started_at = None;
             if !should_restart {
@@ -944,6 +1074,7 @@ async fn supervise_service(
         if wait_or_stop(&mut stop_rx, Duration::from_millis(delay_ms)).await {
             let mut rt = entry.lock().await;
             rt.state = "stopped".to_string();
+            rt.ready = None;
             break;
         }
 
@@ -952,33 +1083,113 @@ async fn supervise_service(
     }
 }
 
-async fn terminate_child(pid: u32, child: &mut tokio::process::Child) {
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if unsafe { libc::kill(pid as i32, 0) } != 0 {
+        return false;
+    }
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid)) {
+        if let Some(close) = stat.rfind(')') {
+            if let Some(state) = stat
+                .get(close + 1..)
+                .and_then(|r| r.split_whitespace().next())
+            {
+                if state == "Z" || state == "X" {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn terminate_child(
+    name: &str,
+    pid: u32,
+    child: &mut tokio::process::Child,
+    stop_signal: StopSignal,
+    stop_timeout_secs: u64,
+    log_writer: &Arc<Mutex<LogWriter>>,
+) {
+    let sig = stop_signal.as_libc_signal();
+    let timeout_secs = stop_timeout_secs.max(1);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+
+    // Snapshot the full process tree (including setsid/su descendants such as postgres)
+    // before sending the stop signal so we can signal and wait on them cleanly.
+    let tree_pids = if pid > 0 {
+        list_process_tree_pids(pid)
+    } else {
+        Vec::new()
+    };
+
     if pid > 0 {
-        if !signal_process_group(pid, libc::SIGTERM) {
-            let _ = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        let pgrp_ok = signal_process_group(pid, sig);
+        if !pgrp_ok {
+            let _ = unsafe { libc::kill(pid as i32, sig) };
+        }
+        // Also signal descendants that may have moved into a separate session/process group (e.g. via `su`).
+        for &desc_pid in &tree_pids {
+            if desc_pid != pid && desc_pid > 0 {
+                let _ = unsafe { libc::kill(desc_pid as i32, sig) };
+            }
         }
     } else {
         let _ = child.start_kill();
     }
 
-    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(_) => {
-            if pid > 0 {
-                cleanup_process_group(pid).await;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let child_exited = tokio::time::timeout(remaining, child.wait()).await.is_ok();
+
+    // Even after the direct child (e.g. `su`) exits, wait for tracked descendants
+    // (e.g. `postgres` flushing its shutdown checkpoint) up to the stop deadline.
+    if child_exited && !tree_pids.is_empty() {
+        while Instant::now() < deadline {
+            let any_alive = tree_pids.iter().copied().any(|p| p != pid && pid_alive(p));
+            if !any_alive {
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Err(_) => {
-            if pid > 0 {
-                if !signal_process_group(pid, libc::SIGKILL) {
-                    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-                }
-            } else {
-                let _ = child.kill().await;
+    }
+
+    let surviving_descendants: Vec<u32> = tree_pids
+        .iter()
+        .copied()
+        .filter(|&p| p != pid && pid_alive(p))
+        .collect();
+    let pgrp_alive = pid > 0 && signal_process_group(pid, 0);
+
+    if !child_exited || !surviving_descendants.is_empty() || pgrp_alive {
+        append_log_line(
+            log_writer,
+            "sys",
+            &format!(
+                "stop timeout ({}s after {}) reached for '{}' (pid={}); escalating to SIGKILL",
+                timeout_secs,
+                stop_signal.name(),
+                name,
+                pid
+            ),
+        )
+        .await;
+        if pid > 0 {
+            if !signal_process_group(pid, libc::SIGKILL) && !child_exited {
+                let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
             }
+        } else if !child_exited {
+            let _ = child.kill().await;
+        }
+        for desc_pid in surviving_descendants {
+            let _ = unsafe { libc::kill(desc_pid as i32, libc::SIGKILL) };
+        }
+        if !child_exited {
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            if pid > 0 {
-                cleanup_process_group(pid).await;
-            }
+        }
+        if pid > 0 {
+            cleanup_process_group(pid).await;
         }
     }
 }

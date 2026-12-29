@@ -1,7 +1,7 @@
 use crate::cli::build_command_string;
 use crate::config::{
     extract_listen_port, format_env_file, load_config, resolve_symlink_target, save_config,
-    RestartPolicy, RouteConfig, ServiceConfig, StatePaths,
+    RestartPolicy, RouteConfig, ServiceConfig, StatePaths, StopSignal,
 };
 use crate::daemon::{ensure_daemon_running, is_daemon_running, send_request};
 use crate::protocol::{Request, ServiceStatus};
@@ -1031,6 +1031,8 @@ pub fn supabase_up(
             restart_delay_ms: 2000,
             autostart: true,
             health_port: Some(secrets.pg_port),
+            stop_signal: StopSignal::Sigint,
+            stop_timeout_secs: 15,
             ..ServiceConfig::default()
         },
     );
@@ -1112,6 +1114,7 @@ NOTIFY pgrst, 'reload schema';
             cwd: None,
             env: BTreeMap::new(),
             env_file: Some(auth_env_path.to_string_lossy().into_owned()),
+            depends_on: vec![DB_SERVICE.to_string()],
             restart: RestartPolicy::Always,
             restart_delay_ms: 2000,
             autostart: true,
@@ -1128,6 +1131,7 @@ NOTIFY pgrst, 'reload schema';
             cwd: None,
             env: BTreeMap::new(),
             env_file: Some(rest_env_path.to_string_lossy().into_owned()),
+            depends_on: vec![DB_SERVICE.to_string()],
             restart: RestartPolicy::Always,
             restart_delay_ms: 2000,
             autostart: true,
