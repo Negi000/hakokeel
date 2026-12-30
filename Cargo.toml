@@ -1,6 +1,6 @@
 [package]
 name = "hakokeel"
-version = "0.6.5"
+version = "0.7.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Negi000/hakokeel"
 readme = "README.md"

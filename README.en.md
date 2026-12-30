@@ -8,7 +8,7 @@ English | [日本語](README.md)
 
 **No Docker. No systemd. One 3.7 MB Rust binary for rootless supervision, HTTPS exposure, and a minimal Docker-free Supabase-compatible core.**
 
-An **early-stage (`v0.6.3`)** tool built for personal projects, restricted Linux sandboxes (Altare, Pterodactyl panels, `proot -0` containers), and small VPS instances.
+An **early-stage (`v0.7.0`)** tool built for personal projects, restricted Linux sandboxes (Altare, Pterodactyl panels, `proot -0` containers), and small VPS instances.
 Named from **`hako` (箱 / box) + `keel`** — the backbone that keeps a small box steady (formerly `boxpilot`).
 
 ![hakokeel TUI demo](docs/demo.svg)
@@ -17,9 +17,10 @@ Named from **`hako` (箱 / box) + `keel`** — the backbone that keeps a small b
 > (no Docker/systemd, `proot` environment, observing since 2026-12-25)
 
 ## Key Features
-- **Single static binary (`musl`)**: Zero runtime dependencies (`v0.6.3`: ~`3.7 MB` on `x86_64`). Keeps `panic = "unwind"` in release builds so a panic in one task cannot abort the supervisor daemon.
-- **Resilient rootless supervisor**: Works without `systemd` or cgroup write access (including `proot -0`). Includes exponential backoff, `max_restarts` limit transitioning to `failed` (not auto-restarted on unrelated reloads), runtime TCP health checks (`health_port`), graceful `SIGTERM` cleanup of surviving grandchildren (1s grace before `SIGKILL`), 5 MiB log rotation, a basic `systemctl` shim, and **full process-tree PSS/RSS memory accounting (`MEM(TREE)`)**.
-- **Minimal Docker-free Supabase-compatible core**: `hakokeel supabase up` launches **PostgreSQL (+ `pgvector`) + PostgREST (`/rest/v1`) + Supabase Auth (`/auth/v1`) + Kong-compatible API gateway** with CSPRNG-generated HS256 keys and automatic free-port fallback.
+- **Single static binary (`musl`)**: Zero runtime dependencies (`~3.7–4.0 MB` on `x86_64`). Keeps `panic = "unwind"` in release builds so a panic in one task cannot abort the supervisor daemon.
+- **Resilient rootless supervisor**: Works without `systemd` or cgroup write access (including `proot -0`). Includes `depends_on` topological startup & reverse shutdown, configurable `stop_signal` (`SIGINT` for PostgreSQL fast shutdown) / `stop_timeout_secs`, exponential backoff, `max_restarts` limit transitioning to `failed`, runtime TCP health checks (`health_port`), graceful `SIGTERM` cleanup of surviving grandchildren, 5 MiB log rotation, a basic `systemctl` shim, and **full process-tree PSS/RSS memory accounting (`MEM(TREE)`)**.
+- **Minimal Docker-free Supabase-compatible core & ops**: `hakokeel supabase up` launches **PostgreSQL (+ `pgvector`) + PostgREST (`/rest/v1`) + Supabase Auth (`/auth/v1`) + Kong-compatible API gateway** with CSPRNG-generated HS256 keys and automatic free-port fallback. Includes `backup` / `backups` / `verify-backup` / `restore` (SHA-256 verified + temp-DB restore verification), `migrate` (`hakokeel.schema_migrations` with checksum drift detection), and `doctor` (RLS / `anon` write grant / unindexed FK / extension advisor).
+- **Built-in MCP server for AI agents**: `hakokeel mcp` serves a stdio JSON-RPC 2.0 MCP server (read-only by default, opt-in `--allow-write`, `--allowed-services`, `--expires-secs`, `0600` audit log, and PostgreSQL read-only transaction enforcement).
 - **Single-port reverse proxy**: HTTP/1.1, SSE, WebSocket upgrades, and static file serving (MIME detection, traversal/dotfile/symlink-escape guards, CRLF-safe redirects).
 - **Zero-extra-port HTTPS exposure**: `hakokeel tunnel start` fetches a CA bundle and SHA-256-verified `cloudflared` even on bare images without `curl` or `ca-certificates`.
 - **Real-time TUI dashboard & self-update**: `hakokeel top` (`ui` / `dash`) displays cgroup v2 working-set memory & reclaimable cache breakdown, CPU limits, OOM kills, throttling, services, proxy/tunnel state, and live logs (`--once` snapshot for non-TTY use). Includes a header update badge and `U` key / `hakokeel update` for SHA-256-verified atomic self-updates.
@@ -54,7 +55,7 @@ This is a **minimal subset** of Supabase, not a drop-in replacement for the full
 - You need **full production Supabase** (Storage, Realtime, Edge Functions, Studio, or `sb_publishable_*` keys).
 - You run multi-node or high-availability production clusters (use Docker / Kubernetes).
 - You need Windows or macOS support (Linux `x86_64` / `aarch64` `musl` only).
-- You require a battle-tested, long-lived project (`v0.6.3` is early-stage solo-maintained OSS).
+- You require a battle-tested, long-lived project (`v0.7.0` is early-stage solo-maintained OSS).
 
 ## Install
 
@@ -83,7 +84,18 @@ hakokeel supabase up
 hakokeel supabase status
 hakokeel supabase keys --env
 hakokeel supabase sql "CREATE TABLE public.scores (id serial PRIMARY KEY, player text, score int);"
-hakokeel supabase down           # keeps data and keys (--purge deletes everything)
+hakokeel supabase backup --keep 7                  # pg_dump + SHA-256 + rotation
+hakokeel supabase backups                          # list backups
+hakokeel supabase verify-backup <backup.sql>       # non-destructive restore test into a temp DB
+hakokeel supabase restore <backup.sql> --yes       # verify SHA-256 and restore
+hakokeel supabase migrate --status                 # list applied / pending SQL migrations
+hakokeel supabase migrate --dir supabase/migrations
+hakokeel supabase doctor                           # check RLS, anon writes, unindexed FKs, extensions
+hakokeel supabase down                             # keeps data and keys (--purge deletes everything)
+
+# Built-in MCP server for AI agents (stdio JSON-RPC 2.0, read-only by default)
+hakokeel mcp
+hakokeel mcp --allow-write --allowed-services my-app --expires-secs 3600
 
 # Real-time TUI dashboard (use ssh -t over SSH)
 hakokeel top

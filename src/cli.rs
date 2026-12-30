@@ -204,6 +204,18 @@ pub enum Commands {
         #[command(subcommand)]
         action: SystemdCommands,
     },
+    /// Run built-in stdio MCP server for AI agents (read-only by default)
+    Mcp {
+        /// Enable write tools (service restart, backup, write SQL); read-only by default
+        #[arg(long)]
+        allow_write: bool,
+        /// Restrict service log/restart access to specific service names (repeatable)
+        #[arg(long = "allowed-services", value_delimiter = ',')]
+        allowed_services: Vec<String>,
+        /// Automatically reject requests after this many seconds (optional session TTL)
+        #[arg(long)]
+        expires_secs: Option<u64>,
+    },
     /// Check for or install the latest hakokeel release (SHA-256 verified)
     Update {
         /// Only check if a newer release is available without modifying the binary
@@ -306,6 +318,58 @@ pub enum SupabaseCommands {
         /// Path to a .sql file
         #[arg(short = 'f', long = "file")]
         file: Option<PathBuf>,
+    },
+    /// Create a SHA-256 verified pg_dump backup with optional rotation
+    Backup {
+        /// Custom output .sql file path (defaults to ~/.hakokeel/supabase/backups/)
+        #[arg(short = 'o', long = "out")]
+        out: Option<PathBuf>,
+        /// Number of most recent backups to keep in the default backup directory (0 = keep all)
+        #[arg(long, default_value_t = 7)]
+        keep: usize,
+        /// Output backup metadata as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List available Supabase SQL backups
+    Backups {
+        /// Output backup list as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a Supabase SQL backup after SHA-256 verification
+    Restore {
+        /// Path to backup .sql file
+        file: PathBuf,
+        /// Confirm overwriting the current database
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Verify a backup's SHA-256 checksum and test-restore it into a temporary database
+    VerifyBackup {
+        /// Path to backup .sql file
+        file: PathBuf,
+        /// Output verification result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply pending SQL migrations from a supabase/migrations directory
+    Migrate {
+        /// Path to migrations directory containing *.sql files
+        #[arg(long, default_value = "supabase/migrations")]
+        dir: PathBuf,
+        /// Only show migration status without applying pending files
+        #[arg(long)]
+        status: bool,
+        /// Output migration status/results as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run read-only Supabase database advisors (RLS, anon grants, unindexed FKs, extensions)
+    Doctor {
+        /// Output advisor report as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Stop Supabase services (preserves data unless --purge is passed)
     Down {
@@ -641,6 +705,103 @@ pub fn run_entrypoint() -> Result<()> {
             SupabaseCommands::Sql { query, file } => {
                 crate::supabase::supabase_sql(&paths, query, file)?;
             }
+            SupabaseCommands::Backup { out, keep, json } => {
+                let res = crate::supabase_ops::supabase_backup(&paths, out, keep)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("backup saved : {}", res.path);
+                    println!("size         : {}", format_bytes(res.bytes));
+                    println!("sha256       : {}", res.sha256);
+                    if res.pruned > 0 {
+                        println!("pruned       : {} older backup(s)", res.pruned);
+                    }
+                }
+            }
+            SupabaseCommands::Backups { json } => {
+                let list = crate::supabase_ops::list_backups(&paths);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else if list.is_empty() {
+                    println!(
+                        "No backups found in {}. Run `hakokeel supabase backup` to create one.",
+                        crate::supabase_ops::backups_dir(&paths).display()
+                    );
+                } else {
+                    for b in list {
+                        let sha_short = b
+                            .sha256
+                            .as_deref()
+                            .map(|s| &s[..s.len().min(12)])
+                            .unwrap_or("-");
+                        println!(
+                            "{}  ({}  sha256={}...)",
+                            b.path,
+                            format_bytes(b.bytes),
+                            sha_short
+                        );
+                    }
+                }
+            }
+            SupabaseCommands::Restore { file, yes } => {
+                let sha = crate::supabase_ops::supabase_restore(&paths, &file, yes)?;
+                println!(
+                    "restored {} (sha256={}...) and reloaded PostgREST schema",
+                    file.display(),
+                    &sha[..sha.len().min(12)]
+                );
+            }
+            SupabaseCommands::VerifyBackup { file, json } => {
+                let res = crate::supabase_ops::supabase_verify_backup(&paths, &file)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("backup verified : {}", res.path);
+                    println!("sha256          : {}", res.sha256);
+                    println!(
+                        "restore test    : OK ({} user table(s) restored into temp DB and cleaned up)",
+                        res.restored_tables
+                    );
+                }
+            }
+            SupabaseCommands::Migrate { dir, status, json } => {
+                let res = crate::supabase_ops::supabase_migrate(&paths, &dir, status)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("migrations dir : {}", res.dir);
+                    for e in &res.entries {
+                        let state = if e.checksum_mismatch {
+                            "DRIFT!"
+                        } else if e.applied {
+                            "applied"
+                        } else {
+                            "pending"
+                        };
+                        println!(
+                            "  [{:<7}] {} ({})",
+                            state,
+                            e.version,
+                            e.applied_at.as_deref().unwrap_or("-")
+                        );
+                    }
+                    if !status {
+                        println!(
+                            "summary: applied {} new migration(s), {} already applied",
+                            res.applied_now.len(),
+                            res.already_applied
+                        );
+                    }
+                }
+            }
+            SupabaseCommands::Doctor { json } => {
+                let report = crate::supabase_ops::supabase_doctor(&paths)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", crate::supabase_ops::format_supabase_doctor(&report));
+                }
+            }
             SupabaseCommands::Down { purge } => {
                 crate::supabase::supabase_down(&paths, purge)?;
             }
@@ -724,6 +885,18 @@ pub fn run_entrypoint() -> Result<()> {
                 crate::systemd::status_unit(&name, user)?;
             }
         },
+        Commands::Mcp {
+            allow_write,
+            allowed_services,
+            expires_secs,
+        } => {
+            let cfg = crate::mcp::McpConfig {
+                allow_write,
+                allowed_services: allowed_services.into_iter().collect(),
+                expires_secs,
+            };
+            crate::mcp::run_mcp_stdio(&paths, cfg)?;
+        }
         Commands::Update {
             check,
             json,

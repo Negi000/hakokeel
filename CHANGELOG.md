@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0 — agent-ops foundation: MCP server, Supabase backups/restore/verify, migrations & DB advisors
+> **Daemon restart required**: no (all new commands and the `hakokeel mcp` stdio server run client-side against the existing daemon and PostgreSQL cluster).
+
+- **MCP server (`hakokeel mcp`)**: built-in JSON-RPC 2.0 Model Context Protocol server over stdio (`2024-11-05`). Read-only by default (`hakokeel_status`, `hakokeel_doctor`, `hakokeel_logs`, `hakokeel_supabase_doctor`, `hakokeel_supabase_backups`, `hakokeel_supabase_sql_read` enforced with `default_transaction_read_only=on` and psql meta-command blocking). Write tools (`hakokeel_service_restart`, `hakokeel_supabase_backup`, `hakokeel_supabase_sql_write`) require explicit `--allow-write`. Supports `--allowed-services` scoping, `--expires-secs` session TTL, and `0600` audit logging (`~/.hakokeel/mcp-audit.log`).
+- **Supabase backups, restore & non-destructive verify**: added `hakokeel supabase backup` (SHA-256 sidecar, `0600` atomic write, `--keep` rotation), `backups`, `restore <file> --yes`, and `verify-backup <file>` (verifies SHA-256 and test-restores into a temporary PostgreSQL database that is always dropped afterwards).
+- **Supabase SQL migrations**: added `hakokeel supabase migrate [--dir supabase/migrations] [--status]` applying `*.sql` files in order, recording versions & SHA-256 checksums in `hakokeel.schema_migrations` (with drift detection), and triggering `NOTIFY pgrst, 'reload schema'`.
+- **Supabase database advisors (`hakokeel supabase doctor`)**: read-only CLI advisor checking RLS-disabled `public` tables, write privileges granted to `anon`, unindexed foreign keys, and key extension availability (`pgcrypto`, `pg_trgm`, `uuid-ossp`, `vector`) with exact enable commands.
+
 ## 0.6.5 — daemon version visibility, clean PostgreSQL shutdown & ready/dependency ordering
 > **Daemon restart required**: yes (for `DaemonInfo` IPC reporting, dependency-ordered startup/shutdown, `SIGINT` fast shutdown, and live `ready` tracking). Binary-only updates still keep running services uninterrupted and now surface a clear `restart required` warning until restarted.
 

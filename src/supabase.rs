@@ -246,7 +246,7 @@ pub fn load_or_create_secrets(paths: &StatePaths) -> Result<SupabaseSecrets> {
     Ok(secrets)
 }
 
-fn write_secret_file(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     let target = resolve_symlink_target(path);
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
@@ -453,7 +453,7 @@ fn find_postgres_bins_in(
     ))
 }
 
-fn find_postgres_bins() -> Option<(u32, PostgresBins)> {
+pub(crate) fn find_postgres_bins() -> Option<(u32, PostgresBins)> {
     let path_var = std::env::var_os("PATH");
     find_postgres_bins_in(
         Path::new("/usr/lib/postgresql"),
@@ -1275,7 +1275,7 @@ pub fn supabase_status(paths: &StatePaths) -> Result<()> {
     Ok(())
 }
 
-fn load_or_create_secrets_readonly(paths: &StatePaths) -> Result<SupabaseSecrets> {
+pub(crate) fn load_or_create_secrets_readonly(paths: &StatePaths) -> Result<SupabaseSecrets> {
     let sp = secrets_path(paths);
     let raw = fs::read_to_string(&sp).with_context(|| {
         format!(
@@ -1318,7 +1318,7 @@ pub fn supabase_keys(paths: &StatePaths, env_fmt: bool, json_fmt: bool) -> Resul
     Ok(())
 }
 
-fn build_supabase_sql_payload(sql: &str) -> Result<String> {
+pub(crate) fn build_supabase_sql_payload(sql: &str) -> Result<String> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         anyhow::bail!("SQL input is empty");

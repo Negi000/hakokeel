@@ -128,6 +128,18 @@ hakokeel systemd uninstall
 # 秘密情報を hakokeel.toml から分離してサービス起動
 hakokeel run my-app --env-file ~/.hakokeel/my-app.env -- node server.js
 
+# Supabase バックアップ・検証・復旧・マイグレーション・DB診断
+hakokeel supabase backup --keep 7                        # SHA-256付き pg_dump + 世代管理
+hakokeel supabase backups                                # 一覧表示
+hakokeel supabase verify-backup <backup.sql>             # SHA-256検証 + 一時DBへ非破壊復元テスト
+hakokeel supabase restore <backup.sql> --yes             # SHA-256検証後に復元 + スキーマ再読込
+hakokeel supabase migrate --dir ./supabase/migrations    # SQLマイグレーション適用（--status で確認のみ）
+hakokeel supabase doctor                                 # RLS無効・anon過剰権限・未貼付FKインデックス・拡張診断
+
+# AIエージェント向け MCP サーバー（stdio JSON-RPC 2.0・既定読み取り専用・監査ログ付き）
+hakokeel mcp                                             # 読み取り専用（status/doctor/logs/SQL read等）
+hakokeel mcp --allow-write --allowed-services my-app --expires-secs 3600
+
 # 更新確認・自己アップデート（SHA-256検証付き・既定では稼働中サービスを止めない）
 hakokeel update --check
 hakokeel update                # バイナリのみ原子的に置換
@@ -162,7 +174,8 @@ hakokeel update --restart      # 置換後にデーモンも再起動
 - **v0.6.1–v0.6.2（完了）**: デーモン生存性強化（`panic = "unwind"`・本番 `unwrap` ゼロ・指数バックオフ・稼働中 TCP ヘルスチェック・孫プロセス `SIGTERM` 清掃）・`hakokeel` へ改名
 - **v0.6.3（完了）**: 実戦記録 #1 反映（プロセスツリー PSS/RSS メモリ集計・cgroup v2 working-set / cache 分離表示・更新検知＆SHA-256 自己アップデート `hakokeel update` / TUI `U`・原子的 `install.sh`）
 - **v0.6.4（完了）**: 実機 systemd 稼働レポート反映（`HOME` 未設定時の passwd 解決＆設定不在エラー・`supabase sql` 末尾 `;` 自動補完・`hakokeel systemd` & `up --foreground`・apt 既定 `postgresql.service` 自動停止・`env_file` / `supabase_api_keys_file` 分離・`save_config` シンボリックリンク保持）
-- **v0.6.5（現在）**: 信頼性強化（旧 daemon バージョン／再起動要否の可視化・`depends_on` 依存順起動＆逆順停止・`stop_signal = "SIGINT"` ＋プロセスツリー停止による PostgreSQL 正常終了・`SIGKILL` 移行ログ・`ready` / `starting` 状態表示）
+- **v0.6.5（完了）**: 信頼性強化（旧 daemon バージョン／再起動要否の可視化・`depends_on` 依存順起動＆逆順停止・`stop_signal = "SIGINT"` ＋プロセスツリー停止による PostgreSQL 正常終了・`SIGKILL` 移行ログ・`ready` / `starting` 状態表示）
+- **v0.7.0（現在）**: エージェント運用土台（`hakokeel mcp` stdio MCP サーバー・Supabase バックアップ/世代管理/非破壊復元検証・`supabase/migrations` 適用・`hakokeel supabase doctor` DB アドバイザ）
 
 ## ライセンス
 

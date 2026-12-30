@@ -778,3 +778,64 @@ autostart = true
         .output();
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn test_mcp_stdio_roundtrip_and_audit_log() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
+    let home = temp_home("mcp-e2e");
+
+    let mut child = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"hakokeel_status","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"hakokeel_service_restart","arguments":{{"service":"foo"}}}}}}"#
+        )
+        .unwrap();
+    }
+
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "mcp exited non-zero: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "hakokeel");
+    assert!(lines[1]["result"]["tools"].as_array().unwrap().len() >= 6);
+    assert_eq!(lines[2]["result"]["isError"], false);
+    assert_eq!(lines[3]["result"]["isError"], true);
+
+    let audit = fs::read_to_string(home.join("mcp-audit.log")).unwrap();
+    assert!(audit.contains("tool=hakokeel_status outcome=ok"));
+    assert!(audit.contains("tool=hakokeel_service_restart outcome=denied"));
+
+    let _ = fs::remove_dir_all(&home);
+}
