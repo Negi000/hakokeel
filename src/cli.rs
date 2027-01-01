@@ -100,6 +100,9 @@ pub enum Commands {
         /// Seconds to wait after stop-signal before escalating to SIGKILL
         #[arg(long = "stop-timeout-secs", default_value_t = 10)]
         stop_timeout_secs: u64,
+        /// Allow overwriting an existing service definition (running processes are not restarted automatically)
+        #[arg(long, visible_alias = "update")]
+        replace: bool,
         /// Wait until health_port accepts TCP connections
         #[arg(long)]
         wait_ready: bool,
@@ -311,20 +314,32 @@ pub enum SupabaseCommands {
         #[arg(long, conflicts_with = "env")]
         json: bool,
     },
-    /// Execute SQL against the Supabase database and reload PostgREST schema cache
+    /// Execute SQL against the Supabase database (reloads PostgREST schema on default DB)
     Sql {
         /// Inline SQL query
         query: Option<String>,
         /// Path to a .sql file
         #[arg(short = 'f', long = "file")]
         file: Option<PathBuf>,
+        /// Target database name (defaults to 'postgres' or profile default)
+        #[arg(long)]
+        db: Option<String>,
+        /// Named target connection profile from ~/.hakokeel/supabase/targets.toml
+        #[arg(long)]
+        target: Option<String>,
     },
-    /// Create a SHA-256 verified pg_dump backup with optional rotation
+    /// Create a SHA-256 verified pg_dump backup with streaming I/O and optional rotation
     Backup {
-        /// Custom output .sql file path (defaults to ~/.hakokeel/supabase/backups/)
+        /// Custom output .sql file path (defaults to per-target backup directory)
         #[arg(short = 'o', long = "out")]
         out: Option<PathBuf>,
-        /// Number of most recent backups to keep in the default backup directory (0 = keep all)
+        /// Target database name (defaults to 'postgres' or profile default)
+        #[arg(long)]
+        db: Option<String>,
+        /// Named target connection profile from ~/.hakokeel/supabase/targets.toml
+        #[arg(long)]
+        target: Option<String>,
+        /// Number of most recent backups to keep in the target backup directory (0 = keep all)
         #[arg(long, default_value_t = 7)]
         keep: usize,
         /// Output backup metadata as JSON
@@ -333,22 +348,40 @@ pub enum SupabaseCommands {
     },
     /// List available Supabase SQL backups
     Backups {
+        /// Target database name (defaults to 'postgres' or profile default)
+        #[arg(long)]
+        db: Option<String>,
+        /// Named target connection profile from ~/.hakokeel/supabase/targets.toml
+        #[arg(long)]
+        target: Option<String>,
         /// Output backup list as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Restore a Supabase SQL backup after SHA-256 verification
+    /// Restore a Supabase SQL backup after streaming SHA-256 verification
     Restore {
         /// Path to backup .sql file
         file: PathBuf,
-        /// Confirm overwriting the current database
+        /// Target database name to restore into (defaults to 'postgres' or profile default)
+        #[arg(long)]
+        db: Option<String>,
+        /// Named target connection profile from ~/.hakokeel/supabase/targets.toml
+        #[arg(long)]
+        target: Option<String>,
+        /// Confirm overwriting the target database
         #[arg(long)]
         yes: bool,
+        /// Output restore result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Verify a backup's SHA-256 checksum and test-restore it into a temporary database
     VerifyBackup {
         /// Path to backup .sql file
         file: PathBuf,
+        /// Named target connection profile from ~/.hakokeel/supabase/targets.toml
+        #[arg(long)]
+        target: Option<String>,
         /// Output verification result as JSON
         #[arg(long)]
         json: bool,
@@ -358,7 +391,13 @@ pub enum SupabaseCommands {
         /// Path to migrations directory containing *.sql files
         #[arg(long, default_value = "supabase/migrations")]
         dir: PathBuf,
-        /// Only show migration status without applying pending files
+        /// Target database name (defaults to 'postgres' or profile default)
+        #[arg(long)]
+        db: Option<String>,
+        /// Named target connection profile from ~/.hakokeel/supabase/targets.toml
+        #[arg(long)]
+        target: Option<String>,
+        /// Only show migration status (strictly read-only, even on uninitialized DBs)
         #[arg(long)]
         status: bool,
         /// Output migration status/results as JSON
@@ -367,6 +406,12 @@ pub enum SupabaseCommands {
     },
     /// Run read-only Supabase database advisors (RLS, anon grants, unindexed FKs, extensions)
     Doctor {
+        /// Target database name (defaults to 'postgres' or profile default)
+        #[arg(long)]
+        db: Option<String>,
+        /// Named target connection profile from ~/.hakokeel/supabase/targets.toml
+        #[arg(long)]
+        target: Option<String>,
         /// Output advisor report as JSON
         #[arg(long)]
         json: bool,
@@ -524,6 +569,7 @@ pub fn run_entrypoint() -> Result<()> {
             depends_on,
             stop_signal,
             stop_timeout_secs,
+            replace,
             wait_ready,
             timeout_secs,
             command,
@@ -538,28 +584,133 @@ pub fn run_entrypoint() -> Result<()> {
                 env_map.insert(k.to_string(), v.to_string());
             }
 
+            let new_svc = ServiceConfig {
+                command: cmd_str,
+                cwd,
+                env: env_map,
+                env_file,
+                depends_on,
+                restart,
+                restart_delay_ms: 2000,
+                max_restarts,
+                autostart: true,
+                health_port,
+                health_check_interval_secs,
+                stop_signal,
+                stop_timeout_secs,
+                ..ServiceConfig::default()
+            };
+
             paths.ensure_dirs()?;
+            let old_raw = fs::read_to_string(&paths.config).ok();
             let mut cfg = load_config(&paths.config)?;
-            cfg.services.insert(
-                name.clone(),
-                ServiceConfig {
-                    command: cmd_str,
-                    cwd,
-                    env: env_map,
-                    env_file,
-                    depends_on,
-                    restart,
-                    restart_delay_ms: 2000,
-                    max_restarts,
-                    autostart: true,
-                    health_port,
-                    health_check_interval_secs,
-                    stop_signal,
-                    stop_timeout_secs,
-                    ..ServiceConfig::default()
-                },
-            );
-            save_config(&paths.config, &cfg)?;
+
+            // Inspect current runtime state before mutating config so we can report accurate status.
+            let runtime_svc = if is_daemon_running(&paths) {
+                send_request(&paths, &Request::Status)
+                    .ok()
+                    .and_then(|r| r.services)
+                    .and_then(|svcs| svcs.into_iter().find(|s| s.name == name))
+            } else {
+                None
+            };
+            let runtime_is_running = runtime_svc
+                .as_ref()
+                .map(|s| s.state == "running")
+                .unwrap_or(false);
+            let runtime_state_label = runtime_svc
+                .as_ref()
+                .map(|s| crate::protocol::display_service_state(s).to_string())
+                .unwrap_or_else(|| "stopped".to_string());
+            let runtime_pid = runtime_svc.as_ref().and_then(|s| s.pid);
+
+            if let Some(existing) = cfg.services.get(&name) {
+                let changed_fields = crate::config::diff_service_config_fields(existing, &new_svc);
+                if changed_fields.is_empty() {
+                    if runtime_is_running {
+                        println!(
+                            "service '{}' unchanged (saved=current, running=pid {}); config not modified",
+                            name,
+                            runtime_pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string())
+                        );
+                    } else {
+                        ensure_daemon_running(&paths)?;
+                        let resp = send_request(&paths, &Request::Start { name: name.clone() })?;
+                        if !resp.ok {
+                            anyhow::bail!("{}", resp.message);
+                        }
+                        println!(
+                            "service '{}' unchanged (config not modified); {}",
+                            name, resp.message
+                        );
+                    }
+                    if wait_ready {
+                        let status_resp = send_request(&paths, &Request::Status)?;
+                        if let Some(svcs) = status_resp.services {
+                            wait_for_ports(&svcs, Some(&name), timeout_secs)?;
+                        }
+                    }
+                    return Ok(());
+                }
+
+                if !replace {
+                    anyhow::bail!(
+                        "service '{}' already exists (runtime state: {}); differing field(s): {}.\n\
+                         Existing definition in {} was preserved.\n\
+                         Re-run with --replace (or --update) to save the new definition (running processes are not restarted automatically).",
+                        name,
+                        runtime_state_label,
+                        changed_fields.join(", "),
+                        paths.config.display()
+                    );
+                }
+
+                cfg.services.insert(name.clone(), new_svc);
+                save_config(&paths.config, &cfg)?;
+                println!(
+                    "saved updated definition for '{}' (changed field(s): {})",
+                    name,
+                    changed_fields.join(", ")
+                );
+                if runtime_is_running {
+                    let _ = send_request(&paths, &Request::Reload);
+                    println!(
+                        "state: running (pid={}) with previous definition — restart pending (run `hakokeel restart {}` to apply)",
+                        runtime_pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string()),
+                        name
+                    );
+                    return Ok(());
+                }
+            } else {
+                cfg.services.insert(name.clone(), new_svc);
+                let save_diff = crate::config::summarize_other_services_save_diff(
+                    old_raw.as_deref(),
+                    &cfg,
+                    &name,
+                );
+                save_config(&paths.config, &cfg)?;
+                if save_diff.other_service_count > 0 {
+                    if save_diff.default_normalized_keys.is_empty() {
+                        println!(
+                            "config saved: added '{}' (other {} service(s): 0 changes)",
+                            name, save_diff.other_service_count
+                        );
+                    } else {
+                        let norm_summary: Vec<String> = save_diff
+                            .default_normalized_keys
+                            .iter()
+                            .map(|(k, c)| format!("{} ({})", k, c))
+                            .collect();
+                        println!(
+                            "config saved: added '{}' (other {} service(s): {} semantic change(s), default keys normalized: {})",
+                            name,
+                            save_diff.other_service_count,
+                            save_diff.semantic_changed_services,
+                            norm_summary.join(", ")
+                        );
+                    }
+                }
+            }
 
             ensure_daemon_running(&paths)?;
             let resp = send_request(&paths, &Request::Start { name: name.clone() })?;
@@ -702,14 +853,39 @@ pub fn run_entrypoint() -> Result<()> {
             SupabaseCommands::Keys { env, json } => {
                 crate::supabase::supabase_keys(&paths, env, json)?;
             }
-            SupabaseCommands::Sql { query, file } => {
-                crate::supabase::supabase_sql(&paths, query, file)?;
+            SupabaseCommands::Sql {
+                query,
+                file,
+                db,
+                target,
+            } => {
+                if db.is_none() && target.is_none() {
+                    crate::supabase::supabase_sql(&paths, query, file)?;
+                } else {
+                    let resolved = crate::supabase_ops::resolve_db_target(
+                        &paths,
+                        &crate::supabase_ops::DbTargetSelector { target, db },
+                    )?;
+                    let out = crate::supabase_ops::supabase_sql_exec_for(&resolved, query, file)?;
+                    print!("{}", out);
+                }
             }
-            SupabaseCommands::Backup { out, keep, json } => {
-                let res = crate::supabase_ops::supabase_backup(&paths, out, keep)?;
+            SupabaseCommands::Backup {
+                out,
+                db,
+                target,
+                keep,
+                json,
+            } => {
+                let resolved = crate::supabase_ops::resolve_db_target(
+                    &paths,
+                    &crate::supabase_ops::DbTargetSelector { target, db },
+                )?;
+                let res = crate::supabase_ops::supabase_backup_for(&paths, &resolved, out, keep)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else {
+                    println!("target       : {}", res.target);
                     println!("backup saved : {}", res.path);
                     println!("size         : {}", format_bytes(res.bytes));
                     println!("sha256       : {}", res.sha256);
@@ -718,14 +894,19 @@ pub fn run_entrypoint() -> Result<()> {
                     }
                 }
             }
-            SupabaseCommands::Backups { json } => {
-                let list = crate::supabase_ops::list_backups(&paths);
+            SupabaseCommands::Backups { db, target, json } => {
+                let resolved = crate::supabase_ops::resolve_db_target(
+                    &paths,
+                    &crate::supabase_ops::DbTargetSelector { target, db },
+                )?;
+                let list = crate::supabase_ops::list_backups_for(&paths, &resolved);
                 if json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 } else if list.is_empty() {
                     println!(
-                        "No backups found in {}. Run `hakokeel supabase backup` to create one.",
-                        crate::supabase_ops::backups_dir(&paths).display()
+                        "No backups found for {} in {}.",
+                        resolved.label(),
+                        crate::supabase_ops::backups_dir_for(&paths, &resolved).display()
                     );
                 } else {
                     for b in list {
@@ -743,19 +924,45 @@ pub fn run_entrypoint() -> Result<()> {
                     }
                 }
             }
-            SupabaseCommands::Restore { file, yes } => {
-                let sha = crate::supabase_ops::supabase_restore(&paths, &file, yes)?;
-                println!(
-                    "restored {} (sha256={}...) and reloaded PostgREST schema",
-                    file.display(),
-                    &sha[..sha.len().min(12)]
-                );
-            }
-            SupabaseCommands::VerifyBackup { file, json } => {
-                let res = crate::supabase_ops::supabase_verify_backup(&paths, &file)?;
+            SupabaseCommands::Restore {
+                file,
+                db,
+                target,
+                yes,
+                json,
+            } => {
+                let resolved = crate::supabase_ops::resolve_db_target(
+                    &paths,
+                    &crate::supabase_ops::DbTargetSelector { target, db },
+                )?;
+                let res = crate::supabase_ops::supabase_restore(&paths, &resolved, &file, yes)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else {
+                    let reload_note = if res.reloaded_postgrest {
+                        " and reloaded PostgREST schema"
+                    } else {
+                        " (default PostgREST schema untouched)"
+                    };
+                    println!(
+                        "restored {} into {} (sha256={}...){}",
+                        res.path,
+                        res.target,
+                        &res.sha256[..res.sha256.len().min(12)],
+                        reload_note
+                    );
+                }
+            }
+            SupabaseCommands::VerifyBackup { file, target, json } => {
+                let resolved = crate::supabase_ops::resolve_db_target(
+                    &paths,
+                    &crate::supabase_ops::DbTargetSelector { target, db: None },
+                )?;
+                let res = crate::supabase_ops::supabase_verify_backup(&paths, &resolved, &file)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("target          : {}", res.target);
                     println!("backup verified : {}", res.path);
                     println!("sha256          : {}", res.sha256);
                     println!(
@@ -764,12 +971,26 @@ pub fn run_entrypoint() -> Result<()> {
                     );
                 }
             }
-            SupabaseCommands::Migrate { dir, status, json } => {
-                let res = crate::supabase_ops::supabase_migrate(&paths, &dir, status)?;
+            SupabaseCommands::Migrate {
+                dir,
+                db,
+                target,
+                status,
+                json,
+            } => {
+                let resolved = crate::supabase_ops::resolve_db_target(
+                    &paths,
+                    &crate::supabase_ops::DbTargetSelector { target, db },
+                )?;
+                let res = crate::supabase_ops::supabase_migrate(&paths, &resolved, &dir, status)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else {
+                    println!("target         : {}", res.target);
                     println!("migrations dir : {}", res.dir);
+                    if !res.initialized {
+                        println!("tracking table : uninitialized (read-only inspection)");
+                    }
                     for e in &res.entries {
                         let state = if e.checksum_mismatch {
                             "DRIFT!"
@@ -794,8 +1015,12 @@ pub fn run_entrypoint() -> Result<()> {
                     }
                 }
             }
-            SupabaseCommands::Doctor { json } => {
-                let report = crate::supabase_ops::supabase_doctor(&paths)?;
+            SupabaseCommands::Doctor { db, target, json } => {
+                let resolved = crate::supabase_ops::resolve_db_target(
+                    &paths,
+                    &crate::supabase_ops::DbTargetSelector { target, db },
+                )?;
+                let report = crate::supabase_ops::supabase_doctor_for(&resolved)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {

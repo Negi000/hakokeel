@@ -1,4 +1,4 @@
-use crate::config::{resolve_symlink_target, StatePaths};
+use crate::config::{load_env_file, resolve_symlink_target, StatePaths};
 use crate::supabase::{
     build_supabase_sql_payload, find_postgres_bins, load_or_create_secrets_readonly,
     write_secret_file, PgLayout, PostgresBins,
@@ -8,24 +8,269 @@ use ring::digest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// CLI / caller target selection for Supabase operational commands.
+#[derive(Debug, Clone, Default)]
+pub struct DbTargetSelector {
+    /// Named connection profile from `~/.hakokeel/supabase/targets.toml`.
+    pub target: Option<String>,
+    /// Database name within the selected PostgreSQL instance (defaults to `postgres` or profile default).
+    pub db: Option<String>,
+}
+
+/// Admin-registered PostgreSQL connection profile stored in `~/.hakokeel/supabase/targets.toml` (mode 0600).
+/// Secrets (e.g. `PGPASSWORD`) belong in `env_file` and are never accepted via CLI args or printed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupabaseTargetProfile {
+    pub host: String,
+    #[serde(default = "default_pg_port")]
+    pub port: u16,
+    #[serde(default = "default_pg_user")]
+    pub user: String,
+    #[serde(default = "default_pg_database")]
+    pub database: String,
+    /// Optional maintenance DB used for CREATE/DROP DATABASE during verify-backup (defaults to `postgres`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_db: Option<String>,
+    /// Optional mode-0600 env file containing `PGPASSWORD=...`, `PGSSLMODE=...`, etc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<String>,
+    /// Whether to run `psql`/`pg_dump` via `su -s /bin/sh postgres` (defaults to false for external targets).
+    #[serde(default)]
+    pub as_postgres_user: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SupabaseTargetsConfig {
+    #[serde(default)]
+    pub targets: BTreeMap<String, SupabaseTargetProfile>,
+}
+
+fn default_pg_port() -> u16 {
+    5432
+}
+
+fn default_pg_user() -> String {
+    "postgres".to_string()
+}
+
+fn default_pg_database() -> String {
+    "postgres".to_string()
+}
+
+pub fn targets_config_path(paths: &StatePaths) -> PathBuf {
+    paths.supabase_dir.join("targets.toml")
+}
+
+pub fn validate_db_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 63 {
+        anyhow::bail!(
+            "invalid database name '{}': must be 1..=63 characters",
+            name
+        );
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap_or('\0');
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        anyhow::bail!(
+            "invalid database name '{}': must start with an ASCII letter or '_'",
+            name
+        );
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!(
+            "invalid database name '{}': only ASCII letters, digits, '_', and '-' are allowed",
+            name
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_target_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 64 {
+        anyhow::bail!(
+            "invalid target profile name '{}': must be 1..=64 characters",
+            name
+        );
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!(
+            "invalid target profile name '{}': only ASCII letters, digits, '_', and '-' are allowed",
+            name
+        );
+    }
+    Ok(())
+}
+
+fn validate_pg_token(label: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        anyhow::bail!("{} cannot be empty", label);
+    }
+    if value.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+        anyhow::bail!("{} contains invalid control characters", label);
+    }
+    Ok(())
+}
+
+fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Resolved PostgreSQL connection parameters for an operational command.
+/// Note: `env` is intentionally private and excluded from `Debug`/serialization so secrets are never leaked.
+#[derive(Clone)]
+pub struct ResolvedDbTarget {
+    pub profile_name: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub database: String,
+    pub maintenance_db: String,
+    pub as_postgres_user: bool,
+    env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ResolvedDbTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedDbTarget")
+            .field("profile_name", &self.profile_name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("database", &self.database)
+            .field("maintenance_db", &self.maintenance_db)
+            .field("as_postgres_user", &self.as_postgres_user)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl ResolvedDbTarget {
+    pub fn is_default_supabase_db(&self) -> bool {
+        self.profile_name.is_none() && self.database == "postgres"
+    }
+
+    pub fn label(&self) -> String {
+        match &self.profile_name {
+            Some(p) => format!("target={}/db={}", p, self.database),
+            None if self.database == "postgres" => "postgres (default)".to_string(),
+            None => format!("db={}", self.database),
+        }
+    }
+}
+
+pub fn load_targets_config(paths: &StatePaths) -> Result<SupabaseTargetsConfig> {
+    let p = targets_config_path(paths);
+    if !p.exists() {
+        return Ok(SupabaseTargetsConfig::default());
+    }
+    let raw = fs::read_to_string(&p)
+        .with_context(|| format!("failed to read Supabase targets config {}", p.display()))?;
+    toml::from_str::<SupabaseTargetsConfig>(&raw)
+        .with_context(|| format!("failed to parse {}", p.display()))
+}
+
+pub fn resolve_db_target(
+    paths: &StatePaths,
+    selector: &DbTargetSelector,
+) -> Result<ResolvedDbTarget> {
+    if let Some(ref db) = selector.db {
+        validate_db_name(db)?;
+    }
+
+    if let Some(ref prof_name) = selector.target {
+        validate_target_name(prof_name)?;
+        let cfg = load_targets_config(paths)?;
+        let prof = cfg.targets.get(prof_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Supabase target profile '{}' not found in {} (refusing to fall back to default DB)",
+                prof_name,
+                targets_config_path(paths).display()
+            )
+        })?;
+        let db = selector.db.clone().unwrap_or_else(|| prof.database.clone());
+        validate_db_name(&db)?;
+        let maint_db = prof
+            .maintenance_db
+            .clone()
+            .unwrap_or_else(|| "postgres".to_string());
+        validate_db_name(&maint_db)?;
+        validate_pg_token("target host", &prof.host)?;
+        validate_pg_token("target user", &prof.user)?;
+        let env = if let Some(ref ef) = prof.env_file {
+            load_env_file(Path::new(ef))
+                .with_context(|| format!("failed to load env_file for target '{}'", prof_name))?
+        } else {
+            BTreeMap::new()
+        };
+        return Ok(ResolvedDbTarget {
+            profile_name: Some(prof_name.clone()),
+            host: prof.host.clone(),
+            port: prof.port,
+            user: prof.user.clone(),
+            database: db,
+            maintenance_db: maint_db,
+            as_postgres_user: prof.as_postgres_user,
+            env,
+        });
+    }
+
+    let secrets = load_or_create_secrets_readonly(paths)?;
+    let layout = PgLayout::resolve(paths);
+    let db = selector
+        .db
+        .clone()
+        .unwrap_or_else(|| "postgres".to_string());
+    validate_db_name(&db)?;
+
+    Ok(ResolvedDbTarget {
+        profile_name: None,
+        host: layout.sock_dir.to_string_lossy().into_owned(),
+        port: secrets.pg_port,
+        user: "postgres".to_string(),
+        database: db,
+        maintenance_db: "postgres".to_string(),
+        as_postgres_user: layout.as_postgres_user,
+        env: BTreeMap::new(),
+    })
+}
+
 pub fn backups_dir(paths: &StatePaths) -> PathBuf {
     paths.supabase_dir.join("backups")
 }
 
-fn ensure_backups_dir(paths: &StatePaths) -> Result<PathBuf> {
-    let dir = backups_dir(paths);
+pub fn backups_dir_for(paths: &StatePaths, target: &ResolvedDbTarget) -> PathBuf {
+    let base = backups_dir(paths);
+    if target.is_default_supabase_db() {
+        base
+    } else if let Some(ref prof) = target.profile_name {
+        base.join("targets").join(prof).join(&target.database)
+    } else {
+        base.join("db").join(&target.database)
+    }
+}
+
+fn ensure_dir_0700(dir: &Path) -> Result<()> {
     let _ = fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir);
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    Ok(dir)
+        .create(dir);
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    Ok(())
 }
 
 fn find_pg_dump(pg_bins: &PostgresBins) -> Result<PathBuf> {
@@ -48,6 +293,10 @@ fn find_pg_dump(pg_bins: &PostgresBins) -> Result<PathBuf> {
 
 pub fn sha256_hex_bytes(data: &[u8]) -> String {
     let d = digest::digest(&digest::SHA256, data);
+    digest_to_hex(&d)
+}
+
+fn digest_to_hex(d: &digest::Digest) -> String {
     let mut hex = String::with_capacity(64);
     for b in d.as_ref() {
         hex.push_str(&format!("{:02x}", b));
@@ -59,7 +308,7 @@ pub fn sha256_hex_file(path: &Path) -> Result<String> {
     let mut f = File::open(path)
         .with_context(|| format!("failed to open {} for SHA-256", path.display()))?;
     let mut ctx = digest::Context::new(&digest::SHA256);
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
@@ -67,12 +316,7 @@ pub fn sha256_hex_file(path: &Path) -> Result<String> {
         }
         ctx.update(&buf[..n]);
     }
-    let d = ctx.finish();
-    let mut hex = String::with_capacity(64);
-    for b in d.as_ref() {
-        hex.push_str(&format!("{:02x}", b));
-    }
-    Ok(hex)
+    Ok(digest_to_hex(&ctx.finish()))
 }
 
 fn utc_compact_stamp() -> String {
@@ -144,47 +388,133 @@ pub struct BackupEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupResult {
+    pub target: String,
+    pub database: String,
     pub path: String,
     pub sha256: String,
     pub bytes: u64,
     pub pruned: usize,
 }
 
-fn run_pg_dump_bytes(pg_dump: &Path, layout: &PgLayout, port: u16) -> Result<Vec<u8>> {
-    let mut cmd = if layout.as_postgres_user {
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let rem = limit.saturating_sub(out.len());
+        if rem > 0 {
+            out.extend_from_slice(&buf[..n.min(rem)]);
+        }
+    }
+    out
+}
+
+/// Streams `pg_dump` stdout directly into `tmp_path` (mode 0600) while computing SHA-256
+/// incrementally in constant memory (~64 KiB buffer). Removes `tmp_path` on any failure.
+fn run_pg_dump_streaming(
+    pg_dump: &Path,
+    target: &ResolvedDbTarget,
+    tmp_path: &Path,
+) -> Result<(String, u64)> {
+    let mut cmd = if target.as_postgres_user {
         let mut c = Command::new("su");
         let shell_cmd = format!(
-            "exec '{}' --clean --if-exists --no-owner --no-privileges -h '{}' -p {} -U postgres -d postgres",
-            pg_dump.display(),
-            layout.sock_dir.display(),
-            port
+            "exec {} --clean --if-exists --no-owner --no-privileges -h {} -p {} -U {} -d {}",
+            shell_quote_single(&pg_dump.to_string_lossy()),
+            shell_quote_single(&target.host),
+            target.port,
+            shell_quote_single(&target.user),
+            shell_quote_single(&target.database),
         );
         c.args(["-s", "/bin/sh", "postgres", "-c", &shell_cmd]);
         c
     } else {
         let mut c = Command::new(pg_dump);
+        c.envs(&target.env);
         c.args([
             "--clean",
             "--if-exists",
             "--no-owner",
             "--no-privileges",
             "-h",
-            &layout.sock_dir.to_string_lossy(),
+            &target.host,
             "-p",
-            &port.to_string(),
+            &target.port.to_string(),
             "-U",
-            "postgres",
+            &target.user,
             "-d",
-            "postgres",
+            &target.database,
         ]);
         c
     };
-    let out = cmd.output().context("failed to execute pg_dump")?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("pg_dump failed ({}): {}", out.status, err.trim());
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("failed to execute pg_dump")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("failed to capture pg_dump stdout"))?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| read_bounded(r, MAX_STDERR_BYTES))
+            .unwrap_or_default()
+    });
+
+    let stream_res = (|| -> Result<(String, u64)> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(tmp_path)
+            .with_context(|| format!("failed to open temp backup {}", tmp_path.display()))?;
+        let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, file);
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        let mut buf = [0u8; STREAM_CHUNK_BYTES];
+        let mut total_bytes = 0u64;
+        loop {
+            let n = stdout.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            ctx.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
+            total_bytes += n as u64;
+        }
+        writer.flush()?;
+        Ok((digest_to_hex(&ctx.finish()), total_bytes))
+    })();
+
+    let status = child.wait().context("failed to wait for pg_dump")?;
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let _ = fs::remove_file(tmp_path);
+        let err = String::from_utf8_lossy(&stderr_bytes);
+        anyhow::bail!(
+            "pg_dump failed for {} ({}): {}",
+            target.label(),
+            status,
+            err.trim()
+        );
     }
-    Ok(out.stdout)
+
+    match stream_res {
+        Ok((sha, bytes)) => {
+            let _ = fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o600));
+            Ok((sha, bytes))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(tmp_path);
+            Err(e)
+        }
+    }
 }
 
 pub fn prune_old_backups(dir: &Path, keep: usize) -> usize {
@@ -200,7 +530,7 @@ pub fn prune_old_backups(dir: &Path, keep: usize) -> usize {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("supabase-") && n.ends_with(".sql"))
+                .map(|n| !n.starts_with('.') && n.ends_with(".sql"))
                 .unwrap_or(false)
         })
         .collect();
@@ -221,46 +551,59 @@ pub fn supabase_backup(
     out_path: Option<PathBuf>,
     keep: usize,
 ) -> Result<BackupResult> {
+    let target = resolve_db_target(paths, &DbTargetSelector::default())?;
+    supabase_backup_for(paths, &target, out_path, keep)
+}
+
+pub fn supabase_backup_for(
+    paths: &StatePaths,
+    target: &ResolvedDbTarget,
+    out_path: Option<PathBuf>,
+    keep: usize,
+) -> Result<BackupResult> {
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
     let pg_dump = find_pg_dump(&pg_bins)?;
-    let secrets = load_or_create_secrets_readonly(paths)?;
-    let layout = PgLayout::resolve(paths);
 
-    let default_dir = ensure_backups_dir(paths)?;
+    let default_dir = backups_dir_for(paths, target);
+    ensure_dir_0700(&default_dir)?;
     let used_default_dir = out_path.is_none();
+    let prefix = if target.is_default_supabase_db() {
+        "supabase".to_string()
+    } else {
+        format!("supabase-{}", target.database)
+    };
     let dest = out_path
-        .unwrap_or_else(|| default_dir.join(format!("supabase-{}.sql", utc_compact_stamp())));
-    let target = resolve_symlink_target(&dest);
-    if let Some(parent) = target.parent() {
+        .unwrap_or_else(|| default_dir.join(format!("{}-{}.sql", prefix, utc_compact_stamp())));
+    let target_file = resolve_symlink_target(&dest);
+    if let Some(parent) = target_file.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
 
-    let dump_bytes = run_pg_dump_bytes(&pg_dump, &layout, secrets.pg_port)?;
-    let sha = sha256_hex_bytes(&dump_bytes);
-    let bytes = dump_bytes.len() as u64;
-
-    let file_name = target
+    let file_name = target_file
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("backup.sql");
-    let tmp = target.with_file_name(format!(".{}.tmp", file_name));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
-        f.write_all(&dump_bytes)?;
-        f.flush()?;
-    }
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    fs::rename(&tmp, &target)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = target_file.with_file_name(format!(
+        ".{}.tmp.{}.{}",
+        file_name,
+        std::process::id(),
+        nanos % 1_000_000
+    ));
 
-    let sidecar = checksum_sidecar_path(&target);
+    let (sha, bytes) = run_pg_dump_streaming(&pg_dump, target, &tmp)?;
+
+    if let Err(e) = fs::rename(&tmp, &target_file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+
+    let sidecar = checksum_sidecar_path(&target_file);
     write_secret_file(&sidecar, &format!("{}  {}\n", sha, file_name))?;
 
     let pruned = if used_default_dir {
@@ -270,6 +613,8 @@ pub fn supabase_backup(
     };
 
     Ok(BackupResult {
+        target: target.label(),
+        database: target.database.clone(),
         path: dest.to_string_lossy().into_owned(),
         sha256: sha,
         bytes,
@@ -278,17 +623,27 @@ pub fn supabase_backup(
 }
 
 pub fn list_backups(paths: &StatePaths) -> Vec<BackupEntry> {
-    let dir = backups_dir(paths);
+    list_backups_in_dir(&backups_dir(paths))
+}
+
+pub fn list_backups_for(paths: &StatePaths, target: &ResolvedDbTarget) -> Vec<BackupEntry> {
+    list_backups_in_dir(&backups_dir_for(paths, target))
+}
+
+fn list_backups_in_dir(dir: &Path) -> Vec<BackupEntry> {
     let mut entries = Vec::new();
-    let Ok(rd) = fs::read_dir(&dir) else {
+    let Ok(rd) = fs::read_dir(dir) else {
         return entries;
     };
     for item in rd.flatten() {
         let p = item.path();
+        if !p.is_file() {
+            continue;
+        }
         let is_sql = p
             .file_name()
             .and_then(|n| n.to_str())
-            .map(|n| n.ends_with(".sql"))
+            .map(|n| !n.starts_with('.') && n.ends_with(".sql"))
             .unwrap_or(false);
         if !is_sql {
             continue;
@@ -314,40 +669,33 @@ pub fn list_backups(paths: &StatePaths) -> Vec<BackupEntry> {
     entries
 }
 
-fn run_psql_capture(
+fn build_psql_command(
     pg_bins: &PostgresBins,
-    layout: &PgLayout,
-    port: u16,
-    database: &str,
-    sql: &str,
+    target: &ResolvedDbTarget,
+    database_override: Option<&str>,
     extra_args: &[&str],
     read_only: bool,
-) -> Result<String> {
-    if !database
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        || database.is_empty()
-    {
-        anyhow::bail!("invalid database name '{}'", database);
-    }
+) -> Result<Command> {
+    let database = database_override.unwrap_or(&target.database);
+    validate_db_name(database)?;
 
-    let mut cmd = if layout.as_postgres_user {
+    let cmd = if target.as_postgres_user {
         let mut c = Command::new("su");
         let mut parts = vec![
-            format!("'{}'", pg_bins.psql.display()),
+            shell_quote_single(&pg_bins.psql.to_string_lossy()),
             "-v".to_string(),
             "ON_ERROR_STOP=1".to_string(),
             "-h".to_string(),
-            format!("'{}'", layout.sock_dir.display()),
+            shell_quote_single(&target.host),
             "-p".to_string(),
-            port.to_string(),
+            target.port.to_string(),
             "-U".to_string(),
-            "postgres".to_string(),
+            shell_quote_single(&target.user),
             "-d".to_string(),
-            database.to_string(),
+            shell_quote_single(database),
         ];
         for arg in extra_args {
-            parts.push(format!("'{}'", arg.replace('\'', "'\"'\"'")));
+            parts.push(shell_quote_single(arg));
         }
         let env_prefix = if read_only {
             "PGOPTIONS='-c default_transaction_read_only=on' "
@@ -359,6 +707,7 @@ fn run_psql_capture(
         c
     } else {
         let mut c = Command::new(&pg_bins.psql);
+        c.envs(&target.env);
         if read_only {
             c.env("PGOPTIONS", "-c default_transaction_read_only=on");
         }
@@ -366,11 +715,11 @@ fn run_psql_capture(
             "-v",
             "ON_ERROR_STOP=1",
             "-h",
-            &layout.sock_dir.to_string_lossy(),
+            &target.host,
             "-p",
-            &port.to_string(),
+            &target.port.to_string(),
             "-U",
-            "postgres",
+            &target.user,
             "-d",
             database,
         ]);
@@ -379,7 +728,18 @@ fn run_psql_capture(
         }
         c
     };
+    Ok(cmd)
+}
 
+fn run_psql_capture(
+    pg_bins: &PostgresBins,
+    target: &ResolvedDbTarget,
+    database_override: Option<&str>,
+    sql: &str,
+    extra_args: &[&str],
+    read_only: bool,
+) -> Result<String> {
+    let mut cmd = build_psql_command(pg_bins, target, database_override, extra_args, read_only)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -397,50 +757,110 @@ fn run_psql_capture(
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub fn supabase_restore(paths: &StatePaths, file: &Path, yes: bool) -> Result<String> {
+/// Streams a SQL file directly into `psql` via an inherited file descriptor (`Stdio::from(file)`),
+/// avoiding loading the entire dump into CLI memory while keeping `0600` file permissions intact.
+fn run_psql_from_file(
+    pg_bins: &PostgresBins,
+    target: &ResolvedDbTarget,
+    database_override: Option<&str>,
+    file: &Path,
+) -> Result<()> {
+    let f =
+        File::open(file).with_context(|| format!("failed to open SQL file {}", file.display()))?;
+    let mut cmd = build_psql_command(pg_bins, target, database_override, &[], false)?;
+    cmd.stdin(Stdio::from(f))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("failed to spawn psql")?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| read_bounded(r, MAX_STDERR_BYTES))
+            .unwrap_or_default()
+    });
+    let status = child.wait().context("failed to wait for psql")?;
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        anyhow::bail!("psql failed ({}): {}", status, stderr.trim());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreResult {
+    pub target: String,
+    pub database: String,
+    pub path: String,
+    pub sha256: String,
+    pub reloaded_postgrest: bool,
+}
+
+pub fn supabase_restore(
+    _paths: &StatePaths,
+    target: &ResolvedDbTarget,
+    file: &Path,
+    yes: bool,
+) -> Result<RestoreResult> {
     if !yes {
         anyhow::bail!(
-            "refusing to overwrite database without --yes. Verify first with: hakokeel supabase verify-backup {}",
+            "refusing to overwrite database '{}' ({}) without --yes. Verify first with: hakokeel supabase verify-backup {}",
+            target.database,
+            target.label(),
             file.display()
         );
     }
+    // Verify checksum in streaming chunks BEFORE touching PostgreSQL.
     let sha = verify_backup_checksum(file)?;
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
-    let secrets = load_or_create_secrets_readonly(paths)?;
-    let layout = PgLayout::resolve(paths);
 
-    let sql = fs::read_to_string(file)
-        .with_context(|| format!("failed to read backup {}", file.display()))?;
-    let mut payload = sql;
-    payload.push_str("\nNOTIFY pgrst, 'reload schema';\n");
-    let _ = run_psql_capture(
-        &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
-        &payload,
-        &[],
-        false,
-    )?;
-    Ok(sha)
+    // Stream backup file directly into psql (constant CLI memory).
+    run_psql_from_file(&pg_bins, target, None, file)?;
+
+    // Only reload PostgREST schema when restoring into the default Supabase database.
+    let reloaded_postgrest = if target.is_default_supabase_db() {
+        let _ = run_psql_capture(
+            &pg_bins,
+            target,
+            None,
+            "NOTIFY pgrst, 'reload schema';\n",
+            &[],
+            false,
+        );
+        true
+    } else {
+        false
+    };
+
+    Ok(RestoreResult {
+        target: target.label(),
+        database: target.database.clone(),
+        path: file.to_string_lossy().into_owned(),
+        sha256: sha,
+        reloaded_postgrest,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyBackupResult {
+    pub target: String,
     pub path: String,
     pub sha256: String,
     pub restored_tables: usize,
     pub temp_database: String,
 }
 
-pub fn supabase_verify_backup(paths: &StatePaths, file: &Path) -> Result<VerifyBackupResult> {
+pub fn supabase_verify_backup(
+    paths: &StatePaths,
+    target: &ResolvedDbTarget,
+    file: &Path,
+) -> Result<VerifyBackupResult> {
+    let _ = paths;
+    // Verify checksum in streaming chunks BEFORE touching PostgreSQL.
     let sha = verify_backup_checksum(file)?;
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
-    let secrets = load_or_create_secrets_readonly(paths)?;
-    let layout = PgLayout::resolve(paths);
 
-    let sql = fs::read_to_string(file)
-        .with_context(|| format!("failed to read backup {}", file.display()))?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -453,29 +873,19 @@ pub fn supabase_verify_backup(paths: &StatePaths, file: &Path) -> Result<VerifyB
 
     run_psql_capture(
         &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
+        target,
+        Some(&target.maintenance_db),
         &format!("CREATE DATABASE {};\n", tmp_db),
         &[],
         false,
     )?;
 
     let verify_res = (|| -> Result<usize> {
-        run_psql_capture(
-            &pg_bins,
-            &layout,
-            secrets.pg_port,
-            &tmp_db,
-            &sql,
-            &[],
-            false,
-        )?;
+        run_psql_from_file(&pg_bins, target, Some(&tmp_db), file)?;
         let count_out = run_psql_capture(
             &pg_bins,
-            &layout,
-            secrets.pg_port,
-            &tmp_db,
+            target,
+            Some(&tmp_db),
             "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema');\n",
             &["-t", "-A"],
             true,
@@ -487,9 +897,8 @@ pub fn supabase_verify_backup(paths: &StatePaths, file: &Path) -> Result<VerifyB
     // Always clean up the temporary verification database.
     let _ = run_psql_capture(
         &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
+        target,
+        Some(&target.maintenance_db),
         &format!("DROP DATABASE IF EXISTS {} WITH (FORCE);\n", tmp_db),
         &[],
         false,
@@ -497,6 +906,7 @@ pub fn supabase_verify_backup(paths: &StatePaths, file: &Path) -> Result<VerifyB
 
     let restored_tables = verify_res?;
     Ok(VerifyBackupResult {
+        target: target.label(),
         path: file.to_string_lossy().into_owned(),
         sha256: sha,
         restored_tables,
@@ -539,7 +949,10 @@ pub struct MigrationStatusEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationRunResult {
+    pub target: String,
+    pub database: String,
     pub dir: String,
+    pub initialized: bool,
     pub applied_now: Vec<String>,
     pub already_applied: usize,
     pub pending: Vec<String>,
@@ -552,16 +965,52 @@ fn sql_literal_quote(s: &str) -> String {
 
 pub fn supabase_migrate(
     paths: &StatePaths,
+    target: &ResolvedDbTarget,
     dir: &Path,
     status_only: bool,
 ) -> Result<MigrationRunResult> {
+    let _ = paths;
     let files = discover_migration_files(dir)?;
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
-    let secrets = load_or_create_secrets_readonly(paths)?;
-    let layout = PgLayout::resolve(paths);
 
-    // Ensure migration tracking table exists.
-    let init_sql = "\
+    let initialized: bool;
+    let mut applied_map: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+    if status_only {
+        // Strictly read-only inspection: never execute DDL on --status.
+        // Connection/permission errors propagate directly instead of being treated as uninitialized.
+        let exists_raw = run_psql_capture(
+            &pg_bins,
+            target,
+            None,
+            "SELECT to_regclass('hakokeel.schema_migrations') IS NOT NULL;\n",
+            &["-t", "-A"],
+            true,
+        )?;
+        initialized = exists_raw.trim() == "t";
+        if initialized {
+            let existing_raw = run_psql_capture(
+                &pg_bins,
+                target,
+                None,
+                "SELECT version || E'\\t' || sha256 || E'\\t' || to_char(applied_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM hakokeel.schema_migrations ORDER BY version;\n",
+                &["-t", "-A"],
+                true,
+            )?;
+            for line in existing_raw.lines() {
+                let mut parts = line.split('\t');
+                if let (Some(ver), Some(hash), Some(ts)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    if !ver.is_empty() {
+                        applied_map.insert(ver.to_string(), (hash.to_string(), ts.to_string()));
+                    }
+                }
+            }
+        }
+    } else {
+        // Apply mode: initialize tracking schema & table, then read existing history.
+        let init_sql = "\
 CREATE SCHEMA IF NOT EXISTS hakokeel;
 CREATE TABLE IF NOT EXISTS hakokeel.schema_migrations (
     version TEXT PRIMARY KEY,
@@ -569,31 +1018,23 @@ CREATE TABLE IF NOT EXISTS hakokeel.schema_migrations (
     applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ";
-    run_psql_capture(
-        &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
-        init_sql,
-        &[],
-        false,
-    )?;
+        run_psql_capture(&pg_bins, target, None, init_sql, &[], false)?;
+        initialized = true;
 
-    let existing_raw = run_psql_capture(
-        &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
-        "SELECT version || E'\\t' || sha256 || E'\\t' || to_char(applied_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM hakokeel.schema_migrations ORDER BY version;\n",
-        &["-t", "-A"],
-        true,
-    )?;
-    let mut applied_map: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for line in existing_raw.lines() {
-        let mut parts = line.split('\t');
-        if let (Some(ver), Some(hash), Some(ts)) = (parts.next(), parts.next(), parts.next()) {
-            if !ver.is_empty() {
-                applied_map.insert(ver.to_string(), (hash.to_string(), ts.to_string()));
+        let existing_raw = run_psql_capture(
+            &pg_bins,
+            target,
+            None,
+            "SELECT version || E'\\t' || sha256 || E'\\t' || to_char(applied_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM hakokeel.schema_migrations ORDER BY version;\n",
+            &["-t", "-A"],
+            true,
+        )?;
+        for line in existing_raw.lines() {
+            let mut parts = line.split('\t');
+            if let (Some(ver), Some(hash), Some(ts)) = (parts.next(), parts.next(), parts.next()) {
+                if !ver.is_empty() {
+                    applied_map.insert(ver.to_string(), (hash.to_string(), ts.to_string()));
+                }
             }
         }
     }
@@ -662,16 +1103,8 @@ CREATE TABLE IF NOT EXISTS hakokeel.schema_migrations (
             format!("{}\n{}\n", body, insert_stmt)
         };
 
-        run_psql_capture(
-            &pg_bins,
-            &layout,
-            secrets.pg_port,
-            "postgres",
-            &exec_sql,
-            &[],
-            false,
-        )
-        .with_context(|| format!("failed to apply migration '{}'", version))?;
+        run_psql_capture(&pg_bins, target, None, &exec_sql, &[], false)
+            .with_context(|| format!("failed to apply migration '{}'", version))?;
 
         applied_now.push(version.clone());
         entries.push(MigrationStatusEntry {
@@ -683,12 +1116,11 @@ CREATE TABLE IF NOT EXISTS hakokeel.schema_migrations (
         });
     }
 
-    if !applied_now.is_empty() {
+    if !applied_now.is_empty() && target.is_default_supabase_db() {
         let _ = run_psql_capture(
             &pg_bins,
-            &layout,
-            secrets.pg_port,
-            "postgres",
+            target,
+            None,
             "NOTIFY pgrst, 'reload schema';\n",
             &[],
             false,
@@ -696,7 +1128,10 @@ CREATE TABLE IF NOT EXISTS hakokeel.schema_migrations (
     }
 
     Ok(MigrationRunResult {
+        target: target.label(),
+        database: target.database.clone(),
         dir: dir.to_string_lossy().into_owned(),
+        initialized,
         applied_now,
         already_applied,
         pending,
@@ -727,6 +1162,8 @@ pub struct ExtensionStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupabaseDoctorReport {
+    pub target: String,
+    pub database: String,
     pub rls_disabled_tables: Vec<String>,
     pub overexposed_anon_grants: Vec<AnonGrantWarning>,
     pub unindexed_foreign_keys: Vec<UnindexedFkHint>,
@@ -734,9 +1171,12 @@ pub struct SupabaseDoctorReport {
 }
 
 pub fn supabase_doctor(paths: &StatePaths) -> Result<SupabaseDoctorReport> {
+    let target = resolve_db_target(paths, &DbTargetSelector::default())?;
+    supabase_doctor_for(&target)
+}
+
+pub fn supabase_doctor_for(target: &ResolvedDbTarget) -> Result<SupabaseDoctorReport> {
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
-    let secrets = load_or_create_secrets_readonly(paths)?;
-    let layout = PgLayout::resolve(paths);
 
     // 1. Tables in `public` without RLS enabled.
     let rls_sql = "\
@@ -748,15 +1188,7 @@ WHERE n.nspname = 'public'
   AND NOT c.relrowsecurity
 ORDER BY c.relname;
 ";
-    let rls_raw = run_psql_capture(
-        &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
-        rls_sql,
-        &["-t", "-A"],
-        true,
-    )?;
+    let rls_raw = run_psql_capture(&pg_bins, target, None, rls_sql, &["-t", "-A"], true)?;
     let rls_disabled_tables: Vec<String> = rls_raw
         .lines()
         .map(str::trim)
@@ -773,15 +1205,7 @@ WHERE grantee = 'anon'
   AND privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'TRIGGER', 'REFERENCES')
 ORDER BY table_name, privilege_type;
 ";
-    let anon_raw = run_psql_capture(
-        &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
-        anon_sql,
-        &["-t", "-A"],
-        true,
-    )?;
+    let anon_raw = run_psql_capture(&pg_bins, target, None, anon_sql, &["-t", "-A"], true)?;
     let mut anon_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in anon_raw.lines() {
         if let Some((tbl, priv_type)) = line.split_once('\t') {
@@ -817,15 +1241,7 @@ WHERE con.contype = 'f'
   )
 ORDER BY c.relname, con.conname;
 ";
-    let fk_raw = run_psql_capture(
-        &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
-        fk_sql,
-        &["-t", "-A"],
-        true,
-    )?;
+    let fk_raw = run_psql_capture(&pg_bins, target, None, fk_sql, &["-t", "-A"], true)?;
     let mut unindexed_foreign_keys = Vec::new();
     for line in fk_raw.lines() {
         let mut parts = line.split('\t');
@@ -849,15 +1265,7 @@ FROM pg_available_extensions
 WHERE name IN ('pgcrypto', 'uuid-ossp', 'vector', 'pg_trgm')
 ORDER BY name;
 ";
-    let ext_raw = run_psql_capture(
-        &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
-        ext_sql,
-        &["-t", "-A"],
-        true,
-    )?;
+    let ext_raw = run_psql_capture(&pg_bins, target, None, ext_sql, &["-t", "-A"], true)?;
     let mut ext_found: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     for line in ext_raw.lines() {
         let mut parts = line.split('\t');
@@ -899,6 +1307,8 @@ ORDER BY name;
     }
 
     Ok(SupabaseDoctorReport {
+        target: target.label(),
+        database: target.database.clone(),
         rls_disabled_tables,
         overexposed_anon_grants,
         unindexed_foreign_keys,
@@ -908,7 +1318,10 @@ ORDER BY name;
 
 pub fn format_supabase_doctor(r: &SupabaseDoctorReport) -> String {
     let mut out = String::new();
-    out.push_str("=== hakokeel supabase doctor ===\n");
+    out.push_str(&format!(
+        "=== hakokeel supabase doctor ({}) ===\n",
+        r.target
+    ));
 
     out.push_str("\n--- Security Advisors (public schema) ---\n");
     if r.rls_disabled_tables.is_empty() {
@@ -1007,43 +1420,54 @@ pub fn validate_mcp_sql(sql: &str, read_only: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn supabase_sql_exec_for(
+    target: &ResolvedDbTarget,
+    query: Option<String>,
+    file: Option<PathBuf>,
+) -> Result<String> {
+    let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
+    let sql = match (query, file) {
+        (Some(q), None) => q,
+        (None, Some(f)) => fs::read_to_string(&f)
+            .with_context(|| format!("failed to read SQL file {}", f.display()))?,
+        (Some(_), Some(_)) => anyhow::bail!("specify either inline SQL or --file, not both"),
+        (None, None) => anyhow::bail!("provide an inline SQL query or --file <path>"),
+    };
+    let payload = if target.is_default_supabase_db() {
+        build_supabase_sql_payload(&sql)?
+    } else {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("SQL query is empty");
+        }
+        if trimmed.ends_with(';') {
+            format!("{}\n", trimmed)
+        } else {
+            format!("{}\n;\n", trimmed)
+        }
+    };
+    run_psql_capture(&pg_bins, target, None, &payload, &[], false)
+}
+
 pub fn supabase_sql_capture_readonly(paths: &StatePaths, sql: &str) -> Result<String> {
     validate_mcp_sql(sql, true)?;
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
-    let secrets = load_or_create_secrets_readonly(paths)?;
-    let layout = PgLayout::resolve(paths);
+    let target = resolve_db_target(paths, &DbTargetSelector::default())?;
     let trimmed = sql.trim();
     let wrapped = if trimmed.ends_with(';') {
         format!("{}\n", trimmed)
     } else {
         format!("{}\n;\n", trimmed)
     };
-    run_psql_capture(
-        &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
-        &wrapped,
-        &[],
-        true,
-    )
+    run_psql_capture(&pg_bins, &target, None, &wrapped, &[], true)
 }
 
 pub fn supabase_sql_capture_write(paths: &StatePaths, sql: &str) -> Result<String> {
     validate_mcp_sql(sql, false)?;
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
-    let secrets = load_or_create_secrets_readonly(paths)?;
-    let layout = PgLayout::resolve(paths);
+    let target = resolve_db_target(paths, &DbTargetSelector::default())?;
     let full = build_supabase_sql_payload(sql)?;
-    run_psql_capture(
-        &pg_bins,
-        &layout,
-        secrets.pg_port,
-        "postgres",
-        &full,
-        &[],
-        false,
-    )
+    run_psql_capture(&pg_bins, &target, None, &full, &[], false)
 }
 
 #[cfg(test)]
@@ -1077,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prune_old_backups_keeps_newest() {
+    fn test_prune_old_backups_keeps_newest_and_ignores_temp_files() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1094,6 +1518,8 @@ mod tests {
             fs::write(&p, "-- sql\n").unwrap();
             fs::write(checksum_sidecar_path(&p), "0".repeat(64)).unwrap();
         }
+        // Hidden temp files must not be counted or listed as valid backups.
+        fs::write(dir.join(".supabase-20261231T000000Z.sql.tmp"), "-- partial").unwrap();
 
         let pruned = prune_old_backups(&dir, 2);
         assert_eq!(pruned, 2);
@@ -1101,6 +1527,9 @@ mod tests {
         assert!(!dir.join("supabase-20261228T000000Z.sql").exists());
         assert!(dir.join("supabase-20261229T000000Z.sql").exists());
         assert!(dir.join("supabase-20261230T000000Z.sql").exists());
+
+        let listed = list_backups_in_dir(&dir);
+        assert_eq!(listed.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1132,5 +1561,90 @@ mod tests {
         assert!(validate_mcp_sql("SET TRANSACTION READ WRITE; DROP TABLE x;", true).is_err());
         assert!(validate_mcp_sql("SET default_transaction_read_only = off;", true).is_err());
         assert!(validate_mcp_sql("CREATE TABLE x (id int);", false).is_ok());
+    }
+
+    #[test]
+    fn test_validate_db_name_and_target_isolation() {
+        assert!(validate_db_name("postgres").is_ok());
+        assert!(validate_db_name("mugen_rehearsal_a").is_ok());
+        assert!(validate_db_name("mugen-b").is_ok());
+        assert!(validate_db_name("").is_err());
+        assert!(validate_db_name("1starts_with_digit").is_err());
+        assert!(validate_db_name("bad;drop").is_err());
+        assert!(validate_db_name("../escape").is_err());
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from(format!("/tmp/hakokeel-target-test-{}", nanos));
+        let paths = StatePaths::from_home(root.clone());
+        fs::create_dir_all(&paths.supabase_dir).unwrap();
+
+        let env_file = root.join("mugen.env");
+        fs::write(&env_file, "PGPASSWORD=super_secret_pw_do_not_leak\n").unwrap();
+        let targets_toml = format!(
+            "[targets.mugen-lab]\nhost = \"127.0.0.1\"\nport = 15433\nuser = \"mugen\"\ndatabase = \"mugen_db\"\nenv_file = \"{}\"\n",
+            env_file.display()
+        );
+        fs::write(targets_config_path(&paths), targets_toml).unwrap();
+
+        // Unknown target must fail rather than falling back to default postgres.
+        let missing = resolve_db_target(
+            &paths,
+            &DbTargetSelector {
+                target: Some("does-not-exist".to_string()),
+                db: None,
+            },
+        );
+        assert!(missing.is_err());
+
+        // Named target loads env_file without exposing secret in Debug or label.
+        let resolved = resolve_db_target(
+            &paths,
+            &DbTargetSelector {
+                target: Some("mugen-lab".to_string()),
+                db: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.database, "mugen_db");
+        assert!(!resolved.is_default_supabase_db());
+        let dbg_str = format!("{:?}", resolved);
+        assert!(!dbg_str.contains("super_secret_pw_do_not_leak"));
+        assert!(!resolved.label().contains("super_secret_pw_do_not_leak"));
+
+        // Backup directories are isolated per target/DB.
+        let default_target = ResolvedDbTarget {
+            profile_name: None,
+            host: "/tmp".to_string(),
+            port: 15432,
+            user: "postgres".to_string(),
+            database: "postgres".to_string(),
+            maintenance_db: "postgres".to_string(),
+            as_postgres_user: false,
+            env: BTreeMap::new(),
+        };
+        let db_a = ResolvedDbTarget {
+            database: "rehearsal_a".to_string(),
+            ..default_target.clone()
+        };
+        assert_eq!(
+            backups_dir_for(&paths, &default_target),
+            backups_dir(&paths)
+        );
+        assert_eq!(
+            backups_dir_for(&paths, &db_a),
+            backups_dir(&paths).join("db").join("rehearsal_a")
+        );
+        assert_eq!(
+            backups_dir_for(&paths, &resolved),
+            backups_dir(&paths)
+                .join("targets")
+                .join("mugen-lab")
+                .join("mugen_db")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

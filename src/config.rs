@@ -323,6 +323,145 @@ fn default_stop_timeout_secs() -> u64 {
     10
 }
 
+fn is_default_stop_timeout_secs(secs: &u64) -> bool {
+    *secs == default_stop_timeout_secs()
+}
+
+/// Returns only field names that differ between two service definitions (never secret values).
+pub fn diff_service_config_fields(old: &ServiceConfig, new: &ServiceConfig) -> Vec<String> {
+    let mut changed = Vec::new();
+    if old.command != new.command {
+        changed.push("command".to_string());
+    }
+    if old.cwd != new.cwd {
+        changed.push("cwd".to_string());
+    }
+    if old.env != new.env {
+        let mut keys = std::collections::BTreeSet::new();
+        for (k, v) in &old.env {
+            if new.env.get(k) != Some(v) {
+                keys.insert(k.as_str());
+            }
+        }
+        for (k, v) in &new.env {
+            if old.env.get(k) != Some(v) {
+                keys.insert(k.as_str());
+            }
+        }
+        let key_list: Vec<&str> = keys.into_iter().collect();
+        changed.push(format!("env[{}]", key_list.join(",")));
+    }
+    if old.env_file != new.env_file {
+        changed.push("env_file".to_string());
+    }
+    if old.depends_on != new.depends_on {
+        changed.push("depends_on".to_string());
+    }
+    if old.restart != new.restart {
+        changed.push("restart".to_string());
+    }
+    if old.restart_delay_ms != new.restart_delay_ms {
+        changed.push("restart_delay_ms".to_string());
+    }
+    if old.max_restart_delay_ms != new.max_restart_delay_ms {
+        changed.push("max_restart_delay_ms".to_string());
+    }
+    if old.max_restarts != new.max_restarts {
+        changed.push("max_restarts".to_string());
+    }
+    if old.stable_window_secs != new.stable_window_secs {
+        changed.push("stable_window_secs".to_string());
+    }
+    if old.autostart != new.autostart {
+        changed.push("autostart".to_string());
+    }
+    if old.health_port != new.health_port {
+        changed.push("health_port".to_string());
+    }
+    if old.health_check_interval_secs != new.health_check_interval_secs {
+        changed.push("health_check_interval_secs".to_string());
+    }
+    if old.health_check_retries != new.health_check_retries {
+        changed.push("health_check_retries".to_string());
+    }
+    if old.health_start_grace_secs != new.health_start_grace_secs {
+        changed.push("health_start_grace_secs".to_string());
+    }
+    if old.stop_signal != new.stop_signal {
+        changed.push("stop_signal".to_string());
+    }
+    if old.stop_timeout_secs != new.stop_timeout_secs {
+        changed.push("stop_timeout_secs".to_string());
+    }
+    changed
+}
+
+/// Summary of how saving `hakokeel.toml` affected other (non-target) services,
+/// distinguishing serialized default-key normalization from semantic changes (never prints values).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OtherServicesSaveDiff {
+    pub other_service_count: usize,
+    pub semantic_changed_services: usize,
+    pub default_normalized_keys: BTreeMap<String, usize>,
+}
+
+pub fn summarize_other_services_save_diff(
+    old_raw_toml: Option<&str>,
+    new_cfg: &Config,
+    target_service: &str,
+) -> OtherServicesSaveDiff {
+    let mut summary = OtherServicesSaveDiff::default();
+    let Some(old_raw) = old_raw_toml else {
+        return summary;
+    };
+    let Ok(old_cfg) = toml::from_str::<Config>(old_raw) else {
+        return summary;
+    };
+    let Ok(old_val) = toml::from_str::<toml::Value>(old_raw) else {
+        return summary;
+    };
+    let Ok(new_raw) = toml::to_string_pretty(new_cfg) else {
+        return summary;
+    };
+    let Ok(new_val) = toml::from_str::<toml::Value>(&new_raw) else {
+        return summary;
+    };
+
+    let old_svcs_val = old_val.get("services").and_then(|v| v.as_table());
+    let new_svcs_val = new_val.get("services").and_then(|v| v.as_table());
+
+    for (name, old_svc) in &old_cfg.services {
+        if name == target_service {
+            continue;
+        }
+        summary.other_service_count += 1;
+        if let Some(new_svc) = new_cfg.services.get(name) {
+            if old_svc != new_svc {
+                summary.semantic_changed_services += 1;
+                continue;
+            }
+            if let (Some(ot), Some(nt)) = (
+                old_svcs_val
+                    .and_then(|m| m.get(name))
+                    .and_then(|v| v.as_table()),
+                new_svcs_val
+                    .and_then(|m| m.get(name))
+                    .and_then(|v| v.as_table()),
+            ) {
+                for key in nt.keys() {
+                    if !ot.contains_key(key) {
+                        *summary
+                            .default_normalized_keys
+                            .entry(key.clone())
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    summary
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServiceConfig {
     pub command: String,
@@ -363,7 +502,10 @@ pub struct ServiceConfig {
     #[serde(default, skip_serializing_if = "is_default_stop_signal")]
     pub stop_signal: StopSignal,
     /// Seconds to wait after stop_signal before escalating to SIGKILL.
-    #[serde(default = "default_stop_timeout_secs")]
+    #[serde(
+        default = "default_stop_timeout_secs",
+        skip_serializing_if = "is_default_stop_timeout_secs"
+    )]
     pub stop_timeout_secs: u64,
 }
 
@@ -1058,5 +1200,41 @@ bare-key-1
         assert_eq!(parsed.stop_timeout_secs, 20);
         let ser = toml::to_string(&parsed).unwrap();
         assert!(ser.contains("stop_signal = \"SIGINT\""));
+    }
+
+    #[test]
+    fn test_stop_timeout_secs_default_omitted_and_diff_helpers() {
+        let mut s1 = ServiceConfig {
+            command: "sleep 600".to_string(),
+            ..ServiceConfig::default()
+        };
+        let ser_default = toml::to_string(&s1).unwrap();
+        assert!(!ser_default.contains("stop_timeout_secs"));
+
+        s1.stop_timeout_secs = 15;
+        let ser_custom = toml::to_string(&s1).unwrap();
+        assert!(ser_custom.contains("stop_timeout_secs = 15"));
+
+        let mut s2 = s1.clone();
+        s2.command = "sleep 900".to_string();
+        s2.env
+            .insert("API_SECRET".to_string(), "super_secret_val".to_string());
+        let fields = diff_service_config_fields(&s1, &s2);
+        assert_eq!(fields, vec!["command", "env[API_SECRET]"]);
+        assert!(!fields.join(",").contains("super_secret_val"));
+
+        let old_raw = "[proxy]\nenabled = false\n\n[services.existing]\ncommand = \"sleep 600\"\nrestart = \"always\"\nrestart_delay_ms = 2000\nmax_restart_delay_ms = 30000\nmax_restarts = 10\nstable_window_secs = 60\nautostart = true\nhealth_check_interval_secs = 10\nhealth_check_retries = 3\nhealth_start_grace_secs = 15\n";
+        let mut cfg: Config = toml::from_str(old_raw).unwrap();
+        cfg.services.insert(
+            "added".to_string(),
+            ServiceConfig {
+                command: "sleep 300".to_string(),
+                ..ServiceConfig::default()
+            },
+        );
+        let diff = summarize_other_services_save_diff(Some(old_raw), &cfg, "added");
+        assert_eq!(diff.other_service_count, 1);
+        assert_eq!(diff.semantic_changed_services, 0);
+        assert!(diff.default_normalized_keys.is_empty());
     }
 }

@@ -839,3 +839,130 @@ fn test_mcp_stdio_roundtrip_and_audit_log() {
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn test_run_existing_name_protection_and_replace_flow() {
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
+    let home = temp_home("run-protect");
+
+    // 1. Register and start `sample`
+    let r1 = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["run", "sample", "--", "sleep", "600"])
+        .output()
+        .unwrap();
+    assert!(
+        r1.status.success(),
+        "initial run failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    std::thread::sleep(Duration::from_millis(300));
+
+    let st1 = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let p1: serde_json::Value = serde_json::from_slice(&st1.stdout).unwrap();
+    let pid1 = p1["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "sample")
+        .unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+
+    // 2. Identical re-run succeeds without modifying config or PID.
+    let r_same = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["run", "sample", "--", "sleep", "600"])
+        .output()
+        .unwrap();
+    assert!(r_same.status.success());
+    let same_out = String::from_utf8_lossy(&r_same.stdout);
+    assert!(
+        same_out.contains("unchanged"),
+        "unexpected output: {}",
+        same_out
+    );
+
+    // 3. Different command without --replace must fail and preserve original definition.
+    let r_conflict = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["run", "sample", "--", "sleep", "900"])
+        .output()
+        .unwrap();
+    assert!(!r_conflict.status.success());
+    let conflict_err = String::from_utf8_lossy(&r_conflict.stderr);
+    assert!(conflict_err.contains("already exists"));
+    assert!(conflict_err.contains("command"));
+    assert!(!conflict_err.contains("900"));
+
+    let toml_after_conflict = fs::read_to_string(home.join("hakokeel.toml")).unwrap();
+    assert!(toml_after_conflict.contains("sleep 600"));
+    assert!(!toml_after_conflict.contains("sleep 900"));
+    assert!(!toml_after_conflict.contains("stop_timeout_secs"));
+
+    // 4. With --replace, config updates while keeping existing running PID intact (restart pending).
+    let r_replace = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["run", "sample", "--replace", "--", "sleep", "900"])
+        .output()
+        .unwrap();
+    assert!(
+        r_replace.status.success(),
+        "replace failed: {}",
+        String::from_utf8_lossy(&r_replace.stderr)
+    );
+    let rep_out = String::from_utf8_lossy(&r_replace.stdout);
+    assert!(
+        rep_out.contains("restart pending"),
+        "unexpected output: {}",
+        rep_out
+    );
+
+    let toml_after_replace = fs::read_to_string(home.join("hakokeel.toml")).unwrap();
+    assert!(toml_after_replace.contains("sleep 900"));
+
+    let st2 = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let p2: serde_json::Value = serde_json::from_slice(&st2.stdout).unwrap();
+    let pid2 = p2["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "sample")
+        .unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        pid1, pid2,
+        "existing running service PID must not change on --replace"
+    );
+
+    // 5. Adding a second service produces 0 changes to existing service & omits default stop_timeout_secs.
+    let r_other = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["run", "other", "--", "sleep", "600"])
+        .output()
+        .unwrap();
+    assert!(r_other.status.success());
+    let other_out = String::from_utf8_lossy(&r_other.stdout);
+    assert!(
+        other_out.contains("other 1 service(s): 0 changes"),
+        "unexpected output: {}",
+        other_out
+    );
+    let toml_final = fs::read_to_string(home.join("hakokeel.toml")).unwrap();
+    assert!(!toml_final.contains("stop_timeout_secs"));
+
+    let _ = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["down"])
+        .output();
+    let _ = fs::remove_dir_all(&home);
+}

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.1 — safe multi-DB Supabase operations, streaming backups, read-only migrate status & run overwrite guards
+> **Daemon restart required**: no (all fixes are client-side in CLI, config serialization, and Supabase operational commands).
+
+- **Strictly read-only `supabase migrate --status`** (#1): `migrate --status` no longer creates `hakokeel` schema or `hakokeel.schema_migrations` on uninitialized databases. It checks `to_regclass('hakokeel.schema_migrations')` under `default_transaction_read_only=on`, reports uninitialized DBs cleanly as `initialized: false` with all migrations `pending` (matching plain and `--json` outputs), and propagates connection/permission errors directly.
+- **Explicit target DB & named connection profiles** (#2): added `--db <name>` and `--target <profile>` (loaded from `0600` `~/.hakokeel/supabase/targets.toml` with secrets kept in `env_file`, never in CLI args or output) to `supabase sql`, `backup`, `backups`, `restore`, `verify-backup`, `migrate`, and `doctor`. Invalid or missing targets fail explicitly without falling back to `postgres`. Backup directories, listings, and `--keep` retention are isolated per target/DB, and `NOTIFY pgrst, 'reload schema'` is only emitted for the default Supabase `postgres` DB.
+- **Streaming backup, restore & verify-backup I/O** (#3): `supabase backup` streams `pg_dump` stdout directly in 64 KiB chunks into a `0600` temp file while computing SHA-256 incrementally (removing partial files on failure so valid generations are never affected). `supabase restore` and `verify-backup` stream the SQL file directly into `psql` stdin (`Stdio::from(file)`) after streaming SHA-256 verification, keeping CLI memory constant even for large dumps.
+- **Existing service name protection in `hakokeel run`** (#4): re-running `hakokeel run <existing>` with an identical definition succeeds without touching `hakokeel.toml`. If the definition differs, `hakokeel run` now preserves the existing definition and fails with the differing field names only (never secret values) unless `--replace` (`--update`) is explicitly passed; `--replace` saves the updated config without automatically restarting an already-running process and reports `restart pending`.
+- **Clean `hakokeel.toml` serialization & save diff summary** (#5): omitted default `stop_timeout_secs = 10` during serialization (matching `stop_signal`) so adding a new service does not introduce spurious default keys on existing services, and added a concise non-secret save summary distinguishing semantic changes from default-key normalization.
+
 ## 0.7.0 — agent-ops foundation: MCP server, Supabase backups/restore/verify, migrations & DB advisors
 > **Daemon restart required**: no (all new commands and the `hakokeel mcp` stdio server run client-side against the existing daemon and PostgreSQL cluster).
 
