@@ -887,21 +887,35 @@ fn test_run_existing_name_protection_and_replace_flow() {
         same_out
     );
 
-    // 3. Different command without --replace must fail and preserve original definition.
+    // 3. Different command/env without --replace must fail and preserve original definition
+    //    without leaking command arguments or secret env values (Issue #7).
+    let arg_sentinel = "sentinel_arg_do_not_leak";
+    let env_sentinel = "sentinel_secret_do_not_leak";
     let r_conflict = Command::new(bin)
         .env("HAKOKEEL_HOME", &home)
-        .args(["run", "sample", "--", "sleep", "900"])
+        .args([
+            "run",
+            "sample",
+            "--env",
+            &format!("MY_SECRET={}", env_sentinel),
+            "--",
+            "sh",
+            "-c",
+            &format!("sleep 900 # {}", arg_sentinel),
+        ])
         .output()
         .unwrap();
     assert!(!r_conflict.status.success());
     let conflict_err = String::from_utf8_lossy(&r_conflict.stderr);
     assert!(conflict_err.contains("already exists"));
     assert!(conflict_err.contains("command"));
-    assert!(!conflict_err.contains("900"));
+    assert!(conflict_err.contains("env[MY_SECRET]"));
+    assert!(!conflict_err.contains(arg_sentinel));
+    assert!(!conflict_err.contains(env_sentinel));
 
     let toml_after_conflict = fs::read_to_string(home.join("hakokeel.toml")).unwrap();
     assert!(toml_after_conflict.contains("sleep 600"));
-    assert!(!toml_after_conflict.contains("sleep 900"));
+    assert!(!toml_after_conflict.contains(arg_sentinel));
     assert!(!toml_after_conflict.contains("stop_timeout_secs"));
 
     // 4. With --replace, config updates while keeping existing running PID intact (restart pending).
@@ -942,6 +956,48 @@ fn test_run_existing_name_protection_and_replace_flow() {
     assert_eq!(
         pid1, pid2,
         "existing running service PID must not change on --replace"
+    );
+
+    // 4b. Re-running with the newly saved definition while old PID is still alive must
+    //     continue surfacing `restart pending` (Issue #8).
+    let r_retry = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["run", "sample", "--", "sleep", "900"])
+        .output()
+        .unwrap();
+    assert!(r_retry.status.success());
+    let retry_out = String::from_utf8_lossy(&r_retry.stdout);
+    assert!(
+        retry_out.contains("restart pending"),
+        "expected restart pending to persist until restarted, got: {}",
+        retry_out
+    );
+
+    // 4c. After `hakokeel restart sample`, PID changes and `restart pending` clears.
+    let r_restart = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["restart", "sample"])
+        .output()
+        .unwrap();
+    assert!(r_restart.status.success());
+    std::thread::sleep(Duration::from_millis(250));
+
+    let r_after_restart = Command::new(bin)
+        .env("HAKOKEEL_HOME", &home)
+        .args(["run", "sample", "--", "sleep", "900"])
+        .output()
+        .unwrap();
+    assert!(r_after_restart.status.success());
+    let after_out = String::from_utf8_lossy(&r_after_restart.stdout);
+    assert!(
+        !after_out.contains("restart pending"),
+        "restart pending should clear after restart, got: {}",
+        after_out
+    );
+    assert!(
+        after_out.contains("runtime definition match not verified"),
+        "expected explicit unverified note, got: {}",
+        after_out
     );
 
     // 5. Adding a second service produces 0 changes to existing service & omits default stop_timeout_secs.

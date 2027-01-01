@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.2 — collision-free auto-named backups, persistent restart-pending notice & CI test stability
+> **Daemon restart required**: no (all fixes are client-side in CLI and Supabase backup naming).
+
+- **Collision-free auto-named Supabase backups** (#6): `hakokeel supabase backup` now uses nanosecond-precision UTC timestamps (`YYYYMMDDTHHMMSSZ_nnnnnnnnn`) and atomically publishes auto-named backups via non-overwriting `hard_link` with `_001`/`_002` suffix retry on collision (strictly preserving ASCII chronological order for `--keep` rotation). Multiple backups taken within the same second (including with `--keep 0`) always preserve distinct recovery points and matching `.sha256` sidecars.
+- **Persistent `restart pending` visibility after `run --replace`** (#8): when `hakokeel run --replace` updates a running service's saved definition without restarting it, `hakokeel` records the service's running PID in `0600` `~/.hakokeel/pending-restarts.json`. Re-running `hakokeel run` with the newly saved definition continues to surface `restart pending` while that PID is still running and automatically clears once restarted; when no pending marker exists, unchanged output explicitly states that runtime definition match is not verified.
+- **Deterministic conflict-leak test** (#7): replaced the numeric `"900"` substring check in `test_run_existing_name_protection_and_replace_flow` with dedicated non-numeric sentinels for command args and env secrets so random temp paths containing `"900"` can never cause false failures in CI.
+
 ## 0.7.1 — safe multi-DB Supabase operations, streaming backups, read-only migrate status & run overwrite guards
 > **Daemon restart required**: no (all fixes are client-side in CLI, config serialization, and Supabase operational commands).
 

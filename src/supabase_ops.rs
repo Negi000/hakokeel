@@ -320,10 +320,11 @@ pub fn sha256_hex_file(path: &Path) -> Result<String> {
 }
 
 fn utc_compact_stamp() -> String {
-    let secs = SystemTime::now()
+    let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let secs = dur.as_secs();
+    let nanos = dur.subsec_nanos();
     // Civil date from Unix epoch seconds (Howard Hinnant's algorithm).
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -340,7 +341,38 @@ fn utc_compact_stamp() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{:04}{:02}{:02}T{:02}{:02}{:02}Z", y, m, d, hour, min, sec)
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z_{:09}",
+        y, m, d, hour, min, sec, nanos
+    )
+}
+
+/// Atomically publishes a temporary backup file into `dir` under an auto-generated
+/// name without ever overwriting an existing backup file (even within the same second
+/// or nanosecond). Uses `_` (0x5F > '.' 0x2E) so lexicographical order strictly
+/// matches chronological creation order.
+fn commit_auto_named_backup(tmp: &Path, dir: &Path, prefix: &str, stamp: &str) -> Result<PathBuf> {
+    for seq in 0u32..1000 {
+        let name = if seq == 0 {
+            format!("{}-{}.sql", prefix, stamp)
+        } else {
+            format!("{}-{}_{:03}.sql", prefix, stamp, seq)
+        };
+        let candidate = dir.join(name);
+        match fs::hard_link(tmp, &candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(tmp);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!(
+        "failed to allocate unique auto-named backup file in {} for stamp {}",
+        dir.display(),
+        stamp
+    )
 }
 
 fn checksum_sidecar_path(file: &Path) -> PathBuf {
@@ -572,39 +604,68 @@ pub fn supabase_backup_for(
     } else {
         format!("supabase-{}", target.database)
     };
-    let dest = out_path
-        .unwrap_or_else(|| default_dir.join(format!("{}-{}.sql", prefix, utc_compact_stamp())));
-    let target_file = resolve_symlink_target(&dest);
-    if let Some(parent) = target_file.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
+    let stamp = utc_compact_stamp();
 
-    let file_name = target_file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("backup.sql");
+    let (staging_parent, tmp_hint_name) = match &out_path {
+        Some(custom) => {
+            let resolved = resolve_symlink_target(custom);
+            if let Some(parent) = resolved.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let parent = resolved
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let fname = resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backup.sql")
+                .to_string();
+            (parent, fname)
+        }
+        None => (default_dir.clone(), format!("{}-{}.sql", prefix, stamp)),
+    };
+
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = target_file.with_file_name(format!(
+    let tmp = staging_parent.join(format!(
         ".{}.tmp.{}.{}",
-        file_name,
+        tmp_hint_name,
         std::process::id(),
         nanos % 1_000_000
     ));
 
     let (sha, bytes) = run_pg_dump_streaming(&pg_dump, target, &tmp)?;
 
-    if let Err(e) = fs::rename(&tmp, &target_file) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
+    let (display_dest, committed_file) = match out_path {
+        Some(custom) => {
+            let resolved = resolve_symlink_target(&custom);
+            if let Err(e) = fs::rename(&tmp, &resolved) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            (custom, resolved)
+        }
+        None => match commit_auto_named_backup(&tmp, &default_dir, &prefix, &stamp) {
+            Ok(final_path) => (final_path.clone(), final_path),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        },
+    };
 
-    let sidecar = checksum_sidecar_path(&target_file);
-    write_secret_file(&sidecar, &format!("{}  {}\n", sha, file_name))?;
+    let final_name = committed_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup.sql");
+    let sidecar = checksum_sidecar_path(&committed_file);
+    write_secret_file(&sidecar, &format!("{}  {}\n", sha, final_name))?;
 
     let pruned = if used_default_dir {
         prune_old_backups(&default_dir, keep)
@@ -615,7 +676,7 @@ pub fn supabase_backup_for(
     Ok(BackupResult {
         target: target.label(),
         database: target.database.clone(),
-        path: dest.to_string_lossy().into_owned(),
+        path: display_dest.to_string_lossy().into_owned(),
         sha256: sha,
         bytes,
         pruned,
@@ -1646,5 +1707,59 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_commit_auto_named_backup_never_overwrites_same_timestamp() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/hakokeel-same-ts-test-{}", nanos));
+        fs::create_dir_all(&dir).unwrap();
+
+        let stamp = "20270101T065500Z-123456789";
+        let mut paths = Vec::new();
+        for (idx, body) in ["row1\n", "row1\nrow2\n", "row1\nrow2\nrow3\n"]
+            .iter()
+            .enumerate()
+        {
+            let tmp = dir.join(format!(".tmp-{}.sql", idx));
+            fs::write(&tmp, body).unwrap();
+            let committed = commit_auto_named_backup(&tmp, &dir, "supabase-qa", stamp).unwrap();
+            assert!(!tmp.exists());
+            let sha = sha256_hex_bytes(body.as_bytes());
+            let fname = committed.file_name().unwrap().to_str().unwrap();
+            fs::write(
+                checksum_sidecar_path(&committed),
+                format!("{}  {}\n", sha, fname),
+            )
+            .unwrap();
+            paths.push(committed);
+        }
+
+        // All 3 commits must have distinct paths, distinct intact contents, and valid checksums.
+        assert_ne!(paths[0], paths[1]);
+        assert_ne!(paths[1], paths[2]);
+        assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "row1\n");
+        assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "row1\nrow2\n");
+        assert_eq!(fs::read_to_string(&paths[2]).unwrap(), "row1\nrow2\nrow3\n");
+        for p in &paths {
+            assert!(verify_backup_checksum(p).is_ok());
+        }
+
+        // Listing is reverse chronological (newest first) and pruning keeps the 2 newest.
+        let listed = list_backups_in_dir(&dir);
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].path, paths[2].to_string_lossy());
+        assert_eq!(listed[2].path, paths[0].to_string_lossy());
+
+        let pruned = prune_old_backups(&dir, 2);
+        assert_eq!(pruned, 1);
+        assert!(!paths[0].exists());
+        assert!(paths[1].exists());
+        assert!(paths[2].exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

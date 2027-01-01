@@ -628,12 +628,22 @@ pub fn run_entrypoint() -> Result<()> {
                 let changed_fields = crate::config::diff_service_config_fields(existing, &new_svc);
                 if changed_fields.is_empty() {
                     if runtime_is_running {
-                        println!(
-                            "service '{}' unchanged (saved=current, running=pid {}); config not modified",
-                            name,
-                            runtime_pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string())
-                        );
+                        let pid_label = runtime_pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        if check_and_prune_pending_restart(&paths, &name, runtime_pid) {
+                            println!(
+                                "service '{}' unchanged (saved=current, running=pid {} with previous definition — restart pending; run `hakokeel restart {}` to apply); config not modified",
+                                name, pid_label, name
+                            );
+                        } else {
+                            println!(
+                                "service '{}' unchanged (saved=current, running=pid {}; runtime definition match not verified); config not modified",
+                                name, pid_label
+                            );
+                        }
                     } else {
+                        clear_pending_restart(&paths, &name);
                         ensure_daemon_running(&paths)?;
                         let resp = send_request(&paths, &Request::Start { name: name.clone() })?;
                         if !resp.ok {
@@ -673,6 +683,9 @@ pub fn run_entrypoint() -> Result<()> {
                     changed_fields.join(", ")
                 );
                 if runtime_is_running {
+                    if let Some(pid) = runtime_pid {
+                        record_pending_restart(&paths, &name, pid);
+                    }
                     let _ = send_request(&paths, &Request::Reload);
                     println!(
                         "state: running (pid={}) with previous definition — restart pending (run `hakokeel restart {}` to apply)",
@@ -681,6 +694,7 @@ pub fn run_entrypoint() -> Result<()> {
                     );
                     return Ok(());
                 }
+                clear_pending_restart(&paths, &name);
             } else {
                 cfg.services.insert(name.clone(), new_svc);
                 let save_diff = crate::config::summarize_other_services_save_diff(
@@ -783,10 +797,11 @@ pub fn run_entrypoint() -> Result<()> {
                 println!("daemon is not running");
                 return Ok(());
             }
-            let resp = send_request(&paths, &Request::Stop { name })?;
+            let resp = send_request(&paths, &Request::Stop { name: name.clone() })?;
             if !resp.ok {
                 anyhow::bail!("{}", resp.message);
             }
+            clear_pending_restart(&paths, &name);
             println!("{}", resp.message);
         }
         Commands::Restart {
@@ -800,6 +815,7 @@ pub fn run_entrypoint() -> Result<()> {
             if !resp.ok {
                 anyhow::bail!("{}", resp.message);
             }
+            clear_pending_restart(&paths, &name);
             println!("{}", resp.message);
             if wait_ready {
                 let status_resp = send_request(&paths, &Request::Status)?;
@@ -817,6 +833,7 @@ pub fn run_entrypoint() -> Result<()> {
                 }
                 println!("{}", resp.message);
             }
+            clear_pending_restart(&paths, &name);
             let mut cfg = load_config(&paths.config)?;
             if cfg.services.remove(&name).is_some() {
                 save_config(&paths.config, &cfg)?;
@@ -2093,6 +2110,59 @@ fn sh_quote(arg: &str) -> String {
         arg.to_string()
     } else {
         format!("'{}'", arg.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn pending_restarts_path(paths: &StatePaths) -> PathBuf {
+    paths.home.join("pending-restarts.json")
+}
+
+fn load_pending_restarts(paths: &StatePaths) -> BTreeMap<String, u32> {
+    let p = pending_restarts_path(paths);
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, u32>>(&raw).unwrap_or_default()
+}
+
+fn save_pending_restarts(paths: &StatePaths, map: &BTreeMap<String, u32>) {
+    let p = pending_restarts_path(paths);
+    if map.is_empty() {
+        let _ = fs::remove_file(&p);
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        let _ = crate::supabase::write_secret_file(&p, &json);
+    }
+}
+
+fn record_pending_restart(paths: &StatePaths, name: &str, pid: u32) {
+    let mut map = load_pending_restarts(paths);
+    map.insert(name.to_string(), pid);
+    save_pending_restarts(paths, &map);
+}
+
+fn clear_pending_restart(paths: &StatePaths, name: &str) {
+    let mut map = load_pending_restarts(paths);
+    if map.remove(name).is_some() {
+        save_pending_restarts(paths, &map);
+    }
+}
+
+fn check_and_prune_pending_restart(
+    paths: &StatePaths,
+    name: &str,
+    current_pid: Option<u32>,
+) -> bool {
+    let mut map = load_pending_restarts(paths);
+    match (map.get(name).copied(), current_pid) {
+        (Some(recorded), Some(pid)) if recorded == pid => true,
+        (Some(_), _) => {
+            map.remove(name);
+            save_pending_restarts(paths, &map);
+            false
+        }
+        _ => false,
     }
 }
 
