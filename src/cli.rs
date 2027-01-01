@@ -328,7 +328,7 @@ pub enum SupabaseCommands {
         #[arg(long)]
         target: Option<String>,
     },
-    /// Create a SHA-256 verified pg_dump backup with streaming I/O and optional rotation
+    /// Create a SHA-256 verified pg_dump backup with streaming I/O and optional rotation (excludes object owners & GRANT/REVOKE via --no-owner --no-privileges)
     Backup {
         /// Custom output .sql file path (defaults to per-target backup directory)
         #[arg(short = 'o', long = "out")]
@@ -358,7 +358,7 @@ pub enum SupabaseCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Restore a Supabase SQL backup after streaming SHA-256 verification
+    /// Restore a Supabase SQL backup after streaming SHA-256 verification (default backups exclude owners & privileges; verify/re-apply GRANT/REVOKE separately)
     Restore {
         /// Path to backup .sql file
         file: PathBuf,
@@ -375,7 +375,7 @@ pub enum SupabaseCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Verify a backup's SHA-256 checksum and test-restore it into a temporary database
+    /// Verify a backup's SHA-256 checksum and test-restore into a temp DB (checks SQL replay & table count only; does not verify object owners or app-role privileges)
     VerifyBackup {
         /// Path to backup .sql file
         file: PathBuf,
@@ -906,6 +906,10 @@ pub fn run_entrypoint() -> Result<()> {
                     println!("backup saved : {}", res.path);
                     println!("size         : {}", format_bytes(res.bytes));
                     println!("sha256       : {}", res.sha256);
+                    println!(
+                        "scope        : owners={}, privileges={} ({})",
+                        res.owners_scope, res.privileges_scope, res.scope_note
+                    );
                     if res.pruned > 0 {
                         println!("pruned       : {} older backup(s)", res.pruned);
                     }
@@ -968,6 +972,10 @@ pub fn run_entrypoint() -> Result<()> {
                         &res.sha256[..res.sha256.len().min(12)],
                         reload_note
                     );
+                    println!(
+                        "scope   : owners={}, privileges={} ({})",
+                        res.owners_scope, res.privileges_scope, res.scope_note
+                    );
                 }
             }
             SupabaseCommands::VerifyBackup { file, target, json } => {
@@ -985,6 +993,10 @@ pub fn run_entrypoint() -> Result<()> {
                     println!(
                         "restore test    : OK ({} user table(s) restored into temp DB and cleaned up)",
                         res.restored_tables
+                    );
+                    println!(
+                        "scope           : owners={}, privileges={} ({})",
+                        res.owners_scope, res.privileges_scope, res.scope_note
                     );
                 }
             }

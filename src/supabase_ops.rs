@@ -375,6 +375,8 @@ fn commit_auto_named_backup(tmp: &Path, dir: &Path, prefix: &str, stamp: &str) -
     )
 }
 
+const BACKUP_SCOPE_HEADER: &str = "# hakokeel-backup-scope: owners=excluded privileges=excluded";
+
 fn checksum_sidecar_path(file: &Path) -> PathBuf {
     let mut s = file.as_os_str().to_os_string();
     s.push(".sha256");
@@ -389,6 +391,55 @@ fn read_sidecar_sha256(file: &Path) -> Option<String> {
         Some(token.to_ascii_lowercase())
     } else {
         None
+    }
+}
+
+/// Reads optional non-secret backup scope metadata from the `.sha256` sidecar.
+/// Returns `("unknown", "unknown")` for arbitrary SQL files without a hakokeel scope marker.
+pub fn read_sidecar_backup_scope(file: &Path) -> (String, String) {
+    let sidecar = checksum_sidecar_path(file);
+    let Ok(raw) = fs::read_to_string(sidecar) else {
+        return ("unknown".to_string(), "unknown".to_string());
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# hakokeel-backup-scope:") {
+            let mut owners = "unknown";
+            let mut privileges = "unknown";
+            for tok in rest.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("owners=") {
+                    if matches!(v, "excluded" | "included") {
+                        owners = v;
+                    }
+                } else if let Some(v) = tok.strip_prefix("privileges=") {
+                    if matches!(v, "excluded" | "included") {
+                        privileges = v;
+                    }
+                }
+            }
+            return (owners.to_string(), privileges.to_string());
+        }
+    }
+    ("unknown".to_string(), "unknown".to_string())
+}
+
+fn format_backup_scope_note(kind: &str, owners: &str, privileges: &str) -> String {
+    match kind {
+        "backup" => "owners (--no-owner) and privileges (--no-privileges) are excluded; verify/re-apply object owners and GRANT/REVOKE after restore".to_string(),
+        "verify" => {
+            if owners == "excluded" && privileges == "excluded" {
+                "restore test checks SQL replay and table count only; owners and privileges are excluded from this backup — verify object owners and app-role GRANT/REVOKE separately after restore".to_string()
+            } else {
+                "restore test checks SQL replay and table count only; owners/privileges scope is unknown (unverified) for this SQL file — verify object owners and app-role GRANT/REVOKE separately after restore".to_string()
+            }
+        }
+        _ => {
+            if owners == "excluded" && privileges == "excluded" {
+                "owners and privileges were excluded from this backup; verify/re-apply object owners and GRANT/REVOKE for app roles".to_string()
+            } else {
+                "owners/privileges scope is unknown (unverified) for this SQL file; verify object owners and GRANT/REVOKE for app roles".to_string()
+            }
+        }
     }
 }
 
@@ -426,6 +477,9 @@ pub struct BackupResult {
     pub sha256: String,
     pub bytes: u64,
     pub pruned: usize,
+    pub owners_scope: String,
+    pub privileges_scope: String,
+    pub scope_note: String,
 }
 
 fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
@@ -665,13 +719,20 @@ pub fn supabase_backup_for(
         .and_then(|n| n.to_str())
         .unwrap_or("backup.sql");
     let sidecar = checksum_sidecar_path(&committed_file);
-    write_secret_file(&sidecar, &format!("{}  {}\n", sha, final_name))?;
+    write_secret_file(
+        &sidecar,
+        &format!("{}  {}\n{}\n", sha, final_name, BACKUP_SCOPE_HEADER),
+    )?;
 
     let pruned = if used_default_dir {
         prune_old_backups(&default_dir, keep)
     } else {
         0
     };
+
+    let owners_scope = "excluded".to_string();
+    let privileges_scope = "excluded".to_string();
+    let scope_note = format_backup_scope_note("backup", &owners_scope, &privileges_scope);
 
     Ok(BackupResult {
         target: target.label(),
@@ -680,6 +741,9 @@ pub fn supabase_backup_for(
         sha256: sha,
         bytes,
         pruned,
+        owners_scope,
+        privileges_scope,
+        scope_note,
     })
 }
 
@@ -856,6 +920,9 @@ pub struct RestoreResult {
     pub path: String,
     pub sha256: String,
     pub reloaded_postgrest: bool,
+    pub owners_scope: String,
+    pub privileges_scope: String,
+    pub scope_note: String,
 }
 
 pub fn supabase_restore(
@@ -874,6 +941,7 @@ pub fn supabase_restore(
     }
     // Verify checksum in streaming chunks BEFORE touching PostgreSQL.
     let sha = verify_backup_checksum(file)?;
+    let (owners_scope, privileges_scope) = read_sidecar_backup_scope(file);
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
 
     // Stream backup file directly into psql (constant CLI memory).
@@ -894,12 +962,16 @@ pub fn supabase_restore(
         false
     };
 
+    let scope_note = format_backup_scope_note("restore", &owners_scope, &privileges_scope);
     Ok(RestoreResult {
         target: target.label(),
         database: target.database.clone(),
         path: file.to_string_lossy().into_owned(),
         sha256: sha,
         reloaded_postgrest,
+        owners_scope,
+        privileges_scope,
+        scope_note,
     })
 }
 
@@ -910,6 +982,9 @@ pub struct VerifyBackupResult {
     pub sha256: String,
     pub restored_tables: usize,
     pub temp_database: String,
+    pub owners_scope: String,
+    pub privileges_scope: String,
+    pub scope_note: String,
 }
 
 pub fn supabase_verify_backup(
@@ -920,6 +995,7 @@ pub fn supabase_verify_backup(
     let _ = paths;
     // Verify checksum in streaming chunks BEFORE touching PostgreSQL.
     let sha = verify_backup_checksum(file)?;
+    let (owners_scope, privileges_scope) = read_sidecar_backup_scope(file);
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
 
     let nanos = SystemTime::now()
@@ -966,12 +1042,16 @@ pub fn supabase_verify_backup(
     );
 
     let restored_tables = verify_res?;
+    let scope_note = format_backup_scope_note("verify", &owners_scope, &privileges_scope);
     Ok(VerifyBackupResult {
         target: target.label(),
         path: file.to_string_lossy().into_owned(),
         sha256: sha,
         restored_tables,
         temp_database: tmp_db,
+        owners_scope,
+        privileges_scope,
+        scope_note,
     })
 }
 
@@ -1759,6 +1839,59 @@ mod tests {
         assert!(!paths[0].exists());
         assert!(paths[1].exists());
         assert!(paths[2].exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sidecar_backup_scope_excluded_vs_unknown_and_sha256_compat() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/hakokeel-scope-test-{}", nanos));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. hakokeel-generated backup with scope comment line in .sha256 sidecar.
+        let hk_file = dir.join("supabase-20270101T130000Z_000000001.sql");
+        fs::write(&hk_file, "SELECT 1;\n").unwrap();
+        let sha = sha256_hex_bytes(b"SELECT 1;\n");
+        fs::write(
+            checksum_sidecar_path(&hk_file),
+            format!(
+                "{}  supabase-20270101T130000Z_000000001.sql\n{}\n",
+                sha, BACKUP_SCOPE_HEADER
+            ),
+        )
+        .unwrap();
+        assert_eq!(verify_backup_checksum(&hk_file).unwrap(), sha);
+        assert_eq!(
+            read_sidecar_backup_scope(&hk_file),
+            ("excluded".to_string(), "excluded".to_string())
+        );
+
+        // 2. Arbitrary SQL file with plain 1-line sidecar -> scope is unknown (unverified).
+        let plain_file = dir.join("external.sql");
+        fs::write(&plain_file, "SELECT 2;\n").unwrap();
+        let sha2 = sha256_hex_bytes(b"SELECT 2;\n");
+        fs::write(
+            checksum_sidecar_path(&plain_file),
+            format!("{}  external.sql\n", sha2),
+        )
+        .unwrap();
+        assert_eq!(verify_backup_checksum(&plain_file).unwrap(), sha2);
+        assert_eq!(
+            read_sidecar_backup_scope(&plain_file),
+            ("unknown".to_string(), "unknown".to_string())
+        );
+
+        // 3. Arbitrary SQL file with no sidecar -> scope is unknown (unverified).
+        let no_sidecar = dir.join("raw.sql");
+        fs::write(&no_sidecar, "SELECT 3;\n").unwrap();
+        assert_eq!(
+            read_sidecar_backup_scope(&no_sidecar),
+            ("unknown".to_string(), "unknown".to_string())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

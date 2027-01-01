@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.3 — explicit backup ownership/privileges scope in help, text & JSON outputs
+> **Daemon restart required**: no (all changes are client-side in Supabase backup/verify/restore CLI output and `.sha256` sidecar metadata).
+
+- **Explicit ownership & privileges scope reporting** (#9): `hakokeel supabase backup` continues using portable `--no-owner --no-privileges` defaults and records a `sha256sum -c`-compatible comment (`# hakokeel-backup-scope: owners=excluded privileges=excluded`) in the `.sha256` sidecar. `backup`, `verify-backup`, and `restore` now expose `owners_scope` (`"excluded"` for hakokeel backups, `"unknown"` for arbitrary external SQL files), `privileges_scope`, and `scope_note` in both plain text and `--json` outputs, and clarify in `--help` that object owners and `GRANT`/`REVOKE` (including app-role permissions) must be verified separately after restore.
+
 ## 0.7.2 — collision-free auto-named backups, persistent restart-pending notice & CI test stability
 > **Daemon restart required**: no (all fixes are client-side in CLI and Supabase backup naming).
 
